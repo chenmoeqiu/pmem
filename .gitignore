@@ -1,14 +1,22 @@
-# 个人记忆数据绝不进仓库
+# 个人数据与备份（绝不进仓库）
 data/
 *.db
 *.db-wal
 *.db-shm
 *.jsonl
+_backups/
 
-# 密钥绝不进仓库
+# 密钥
 secrets.toml
 .env
 *.key
+
+# 属于个人的文件：仓库里只留示例
+persona.md
+profile.md
+
+# 脱敏之前的原稿、真实例子、敏感词表
+docs/_private/
 
 # Python
 __pycache__/
@@ -20,19 +28,6 @@ venv/
 .vscode/
 .idea/
 
-# 私有：脱敏前的原稿、真实例子、敏感词表（不进仓库）
-docs/_private/
-# 备份与快照
-_backups/
-
-# 自己的人设（属于个人偏好，仓库里只留 persona.example.md）
-persona.md
-
-# 调试/临时产物（写探针脚本时容易漏删）
+# 调试与临时产物
 *.out
 .*.py
-
-# 本机生成的 DSH bundle 配置（含绝对路径）
-integrations/dsh-pmem/cordis.patch.yml
-# 用户画像（个人内容，不进仓库）
-profile.md
