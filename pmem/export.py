@@ -74,12 +74,6 @@ def export_jsonl(con: sqlite3.Connection, cfg: Config, out_path: Path) -> int:
     return n
 
 
-def _slug(title: str | None, source_id: str) -> str:
-    base = (title or "untitled").strip().replace("/", "_").replace("\\", "_")
-    base = "".join(ch for ch in base if ch not in '<>:"|?*\n\r\t')[:40]
-    return f"{clock.parse_iso(None) or ''}{base}_{source_id[:8]}".strip() or source_id[:8]
-
-
 def export_markdown(con: sqlite3.Connection, cfg: Config, out_dir: Path) -> int:
     off = cfg.get("runtime", "utc_offset_hours", default=8)
     out_dir.mkdir(parents=True, exist_ok=True)

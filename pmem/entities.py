@@ -30,7 +30,7 @@ from . import clock
 ROLE_WORDS = {
     "老板", "上司", "领导", "技术总监", "经理", "主任工程师", "创办人", "创始人",
     "同事", "同学", "同门M", "师弟", "师弟L", "朋友", "友人s", "友人S", "客户",
-    "客户博士", "销售", "作者", "前任", "弟弟", "表弟", "长辈", "小妹妹",
+    "客户博士", "销售", "作者", "前任", "弟弟", "表弟", "爷爷", "小妹妹",
     "研究生", "新手", "猎头", "男性", "用户", "中介", "供应商",
 }
 
@@ -47,7 +47,7 @@ def ensure_entity(con: sqlite3.Connection, kind: str, name: str,
     if kind not in ("person", "org"):
         raise ValueError("kind 只能是 person / org")
     is_role = 1 if (kind == "person" and name in ROLE_WORDS) else 0
-    # 大小写不同的同名实体要合并（"原公司" 和 "原公司" 是同一家公司）。
+    # 大小写不同的同名实体要合并（"hkc" 和 "原公司" 是同一家公司）。
     # 用 NOCASE 查、保留先出现的写法，避免同一实体被拆成两份。
     same = con.execute("SELECT id FROM entities WHERE kind = ? AND name = ? COLLATE NOCASE",
                        (kind, name)).fetchone()
@@ -70,7 +70,7 @@ def sync_from_tags(con: sqlite3.Connection) -> dict:
     """把已批准的「人物/机构」标签投影成实体，并重建"段→实体"提及。
 
     幂等：实体按 (kind,name) 去重，提及按 (segment,entity) 去重。
-    机构标签里"某激光公司""某材料公司"这种既是机构又被当人物的，各自成一条，不互相覆盖。
+    机构标签里"某激光公司""康宁"这种既是机构又被当人物的，各自成一条，不互相覆盖。
     """
     created = 0
     for r in con.execute(

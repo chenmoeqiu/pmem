@@ -118,7 +118,10 @@ def import_voyager(
         created_at = clock.to_iso_utc(dt)
         precision = "conversation"
     elif date_only:
-        dt = clock.parse_iso(date_only + "T00:00:00+08:00")
+        sign = "+" if off >= 0 else "-"
+        hh = int(abs(off))
+        mm = int(round((abs(off) - hh) * 60))
+        dt = clock.parse_iso(f"{date_only}T00:00:00{sign}{hh:02d}:{mm:02d}")
         created_at = clock.to_iso_utc(dt) if dt else None
         precision = "conversation"
     else:

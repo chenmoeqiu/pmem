@@ -66,24 +66,30 @@ def add_fact(con: sqlite3.Connection, kind: str, subject: str, value: str, *,
                 "confirmed": {"id": int(cur["id"]), "value": cur["value"]}}
 
     superseded: list[int] = []
-    if origin == "confirmed":
-        for r in con.execute(
-                "SELECT id FROM profile_facts WHERE kind = ? AND subject = ? "
-                "AND superseded_by IS NULL AND value <> ?",
-                (kind, subject, value)).fetchall():
-            con.execute("UPDATE profile_facts SET superseded_by = -1, valid_to = COALESCE(valid_to, ?) "
-                        "WHERE id = ?", (clock.now_utc_iso(), int(r["id"])))
-            superseded.append(int(r["id"]))
+    con.execute("BEGIN")
+    try:
+        if origin == "confirmed":
+            for r in con.execute(
+                    "SELECT id FROM profile_facts WHERE kind = ? AND subject = ? "
+                    "AND superseded_by IS NULL AND value <> ?",
+                    (kind, subject, value)).fetchall():
+                con.execute("UPDATE profile_facts SET superseded_by = -1, valid_to = COALESCE(valid_to, ?) "
+                            "WHERE id = ?", (clock.now_utc_iso(), int(r["id"])))
+                superseded.append(int(r["id"]))
 
-    cur2 = con.execute(
-        "INSERT INTO profile_facts(kind, subject, value, valid_from, valid_to, "
-        "evidence, origin, created_at) VALUES (?,?,?,?,?,?,?,?)",
-        (kind, subject, value, valid_from, valid_to,
-         json.dumps(ev, ensure_ascii=False), origin, clock.now_utc_iso()))
-    fid = int(cur2.lastrowid)
-    if superseded:
-        con.execute("UPDATE profile_facts SET superseded_by = ? WHERE superseded_by = -1 "
-                    "AND kind = ? AND subject = ?", (fid, kind, subject))
+        cur2 = con.execute(
+            "INSERT INTO profile_facts(kind, subject, value, valid_from, valid_to, "
+            "evidence, origin, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (kind, subject, value, valid_from, valid_to,
+             json.dumps(ev, ensure_ascii=False), origin, clock.now_utc_iso()))
+        fid = int(cur2.lastrowid)
+        if superseded:
+            con.execute("UPDATE profile_facts SET superseded_by = ? WHERE superseded_by = -1 "
+                        "AND kind = ? AND subject = ?", (fid, kind, subject))
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
     return {"ok": True, "id": fid, "superseded": superseded, "evidence": ev}
 
 
@@ -91,10 +97,33 @@ def confirm(con: sqlite3.Connection, fact_id: int) -> dict[str, Any]:
     row = con.execute("SELECT * FROM profile_facts WHERE id = ?", (fact_id,)).fetchone()
     if not row:
         return {"ok": False, "reason": "没有这条"}
-    if row["origin"] == "confirmed":
+    if row["origin"] == "confirmed" and row["superseded_by"] is None:
         return {"ok": True, "id": fact_id, "already": True}
-    con.execute("UPDATE profile_facts SET origin = 'confirmed' WHERE id = ?", (fact_id,))
-    return {"ok": True, "id": fact_id, "already": False}
+    now_iso = clock.now_utc_iso()
+    con.execute("BEGIN")
+    try:
+        superseded: list[int] = []
+        for r in con.execute(
+                "SELECT id, origin FROM profile_facts WHERE kind = ? AND subject = ? "
+                "AND superseded_by IS NULL AND id <> ? AND value <> ?",
+                (row["kind"], row["subject"], fact_id, row["value"])).fetchall():
+            if r["origin"] == "confirmed":
+                con.execute(
+                    "UPDATE profile_facts SET superseded_by = ?, valid_to = COALESCE(valid_to, ?) "
+                    "WHERE id = ?", (fact_id, now_iso, int(r["id"])))
+            else:
+                con.execute(
+                    "UPDATE profile_facts SET superseded_by = ? WHERE id = ?",
+                    (fact_id, int(r["id"])))
+            superseded.append(int(r["id"]))
+        con.execute(
+            "UPDATE profile_facts SET origin = 'confirmed', superseded_by = NULL WHERE id = ?",
+            (fact_id,))
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return {"ok": True, "id": fact_id, "already": False, "superseded": superseded}
 
 
 def list_facts(con: sqlite3.Connection, *, subject: str | None = None,

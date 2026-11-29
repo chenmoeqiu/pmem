@@ -39,7 +39,7 @@ def purge_message(
     note: str | None = None,
 ) -> dict:
     row = con.execute(
-        "SELECT id, conversation_id FROM messages WHERE id = ?", (message_id,)
+        "SELECT id, conversation_id, seq FROM messages WHERE id = ?", (message_id,)
     ).fetchone()
     if not row:
         return {"ok": False, "reason": "message not found"}
@@ -56,7 +56,16 @@ def purge_message(
         (message_id,),
     )
     con.execute(
-        "UPDATE attachments SET state = 'purged' WHERE message_id = ?", (message_id,)
+        "UPDATE attachments SET state = 'purged', description = NULL, described_at = NULL "
+        "WHERE message_id = ?",
+        (message_id,),
+    )
+    con.execute("DELETE FROM memory_tags WHERE message_id = ?", (message_id,))
+    con.execute("DELETE FROM import_gaps WHERE message_id = ?", (message_id,))
+    # 若某话题段只包含这一条消息，连段一并清掉（级联清 segment_tags / entity_mentions）
+    con.execute(
+        "DELETE FROM segments WHERE conversation_id = ? AND start_seq = ? AND end_seq = ?",
+        (row["conversation_id"], row["seq"], row["seq"]),
     )
     removed = _delete_files_if_orphan(con, media_root, atts) if hard_files else 0
     con.execute(
@@ -90,7 +99,8 @@ def purge_conversation(
         (conversation_id,),
     )
     con.execute(
-        "UPDATE attachments SET state = 'purged' WHERE conversation_id = ?",
+        "UPDATE attachments SET state = 'purged', description = NULL, described_at = NULL "
+        "WHERE conversation_id = ?",
         (conversation_id,),
     )
     con.execute(
@@ -99,6 +109,15 @@ def purge_conversation(
     con.execute(
         "DELETE FROM memory_tags WHERE message_id IN "
         "(SELECT id FROM messages WHERE conversation_id = ?)",
+        (conversation_id,),
+    )
+    # segments 删除会通过外键级联清掉 segment_tags 和 entity_mentions
+    con.execute("DELETE FROM segments WHERE conversation_id = ?", (conversation_id,))
+    con.execute("DELETE FROM cold_queue WHERE conversation_id = ?", (conversation_id,))
+    con.execute("DELETE FROM import_gaps WHERE conversation_id = ?", (conversation_id,))
+    con.execute(
+        "UPDATE routing_log SET input_preview = '[purged]', keywords = '[]', reason = '' "
+        "WHERE conversation_id = ?",
         (conversation_id,),
     )
     removed = _delete_files_if_orphan(con, media_root, atts) if hard_files else 0

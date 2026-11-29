@@ -24,7 +24,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import clock, entities
+from . import clock, entities, llm
 
 KINDS = {
     "merge_entity": "把几个实体合成一个：提及与区间归到 target，其余名字记成 alias",
@@ -69,7 +69,7 @@ def _item(con: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
         "WHERE id = ?", (item_id,)).fetchone()
 
 
-def _inventory(con: sqlite3.Connection, limit: int = 40) -> str:
+def _inventory(con: sqlite3.Connection, limit: int = 200) -> str:
     """给模型看的"可引用对象"清单。没有它，模型会自己编 id。"""
     ents = con.execute(
         "SELECT id, kind, name, is_role FROM entities ORDER BY id LIMIT ?",
@@ -110,9 +110,8 @@ def _ask_model(con: sqlite3.Connection, provider, row: sqlite3.Row) -> dict[str,
     text = (raw or "").strip()
     if not text or text == "{}":
         return {"ok": False, "reason": "模型没有给出建议（离线或返回空）"}
-    try:
-        data = json.loads(text)
-    except Exception:
+    data = llm.extract_json(text)
+    if data is None:
         return {"ok": False, "reason": f"模型输出不是 JSON：{text[:80]}"}
     if not isinstance(data, dict):
         return {"ok": False, "reason": "模型输出不是对象"}
@@ -136,10 +135,14 @@ def validate(con: sqlite3.Connection, action: dict) -> tuple[bool, str]:
     if kind == "merge_entity":
         tgt = p.get("target")
         srcs = p.get("sources") or []
-        if not isinstance(tgt, int) or not _entity(con, tgt):
+        trow = _entity(con, tgt) if isinstance(tgt, int) else None
+        if not trow:
             return False, f"target 实体不存在：{tgt!r}"
-        if not srcs or not all(isinstance(s, int) and _entity(con, s) for s in srcs):
+        srows = [_entity(con, s) if isinstance(s, int) else None for s in srcs]
+        if not srcs or any(r is None for r in srows):
             return False, f"sources 里有不存在的实体：{srcs!r}"
+        if any(r["kind"] != trow["kind"] for r in srows):
+            return False, "不能把不同类型（person/org）的实体合并"
         if tgt in srcs:
             return False, "target 不能出现在 sources 里"
         return True, ""
@@ -275,7 +278,13 @@ def _exec_merge_entity(con: sqlite3.Connection, p: dict) -> dict:
     mentions = tenure = 0
     for sid in [int(s) for s in p["sources"]]:
         s = _entity(con, sid)
+        if not s:
+            continue
         aliases.add(s["name"])
+        try:
+            aliases.update(json.loads(s["aliases"] or "[]"))
+        except Exception:
+            pass
         mentions += con.execute(
             "INSERT OR IGNORE INTO entity_mentions(segment_id, entity_id, created_at) "
             "SELECT segment_id, ?, created_at FROM entity_mentions WHERE entity_id = ?",
@@ -323,16 +332,24 @@ def _exec_set_tenure(con: sqlite3.Connection, p: dict) -> dict:
 
 def _exec_merge_tag(con: sqlite3.Connection, p: dict) -> dict:
     name = str(p["name"]).strip()
-    src = con.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+    src = con.execute("SELECT id, path, dimension FROM tags WHERE name = ?", (name,)).fetchone()
     into = (p.get("into") or "").strip()
     if not into:
         con.execute("UPDATE tags SET state = 'approved' WHERE id = ?", (int(src["id"]),))
         return {"approved": name}
-    tgt = con.execute("SELECT id FROM tags WHERE name = ?", (into,)).fetchone()
+    tgt = con.execute("SELECT id, path, dimension FROM tags WHERE name = ?", (into,)).fetchone()
     moved = con.execute(
         "INSERT OR IGNORE INTO segment_tags(segment_id, tag_id, weight, source, created_at) "
         "SELECT segment_id, ?, weight, source, created_at FROM segment_tags WHERE tag_id = ?",
         (int(tgt["id"]), int(src["id"]))).rowcount
+    # 若被合并的标签是某些子标签的父节点，把子标签改挂到目标标签下并同步更新 path
+    src_prefix = src["path"] or f"{src['dimension']}/{name}"
+    tgt_prefix = tgt["path"] or f"{tgt['dimension']}/{into}"
+    for child in con.execute("SELECT id, name, path FROM tags WHERE parent_id = ?", (int(src["id"]),)).fetchall():
+        cpath = child["path"] or ""
+        new_path = (tgt_prefix + cpath[len(src_prefix):]) if cpath.startswith(src_prefix) else f"{tgt_prefix}/{child['name']}"
+        con.execute("UPDATE tags SET parent_id = ?, path = ? WHERE id = ?",
+                    (int(tgt["id"]), new_path, int(child["id"])))
     con.execute("DELETE FROM segment_tags WHERE tag_id = ?", (int(src["id"]),))
     con.execute("DELETE FROM tags WHERE id = ?", (int(src["id"]),))
     return {"merged": name, "into": into, "links_moved": moved}

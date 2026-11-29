@@ -17,7 +17,7 @@ import json
 import sqlite3
 from typing import Any
 
-from . import clock, prompt
+from . import clock, llm, prompt
 
 DIMS = prompt.DIMENSIONS
 
@@ -72,6 +72,8 @@ def add_tag(
 
     row = _tag_by_name(con, name)
     if row:
+        if row["dimension"] != dimension:
+            raise ValueError(f"标签「{name}」已存在于维度「{row['dimension']}」，不能重复用于「{dimension}」")
         return {"ok": True, "id": row["id"], "name": name, "dimension": row["dimension"],
                 "state": row["state"], "existed": True}
 
@@ -181,10 +183,23 @@ def untagged_conversations(con: sqlite3.Connection, *, limit: int = 20) -> list[
     rows = con.execute(
         """SELECT c.id, c.title FROM conversations c
             WHERE c.state = 'active'
+              AND COALESCE(c.no_recall, 0) = 0
+              AND c.source <> 'task'
               AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.conversation_id = c.id)
             ORDER BY c.started_at DESC LIMIT ?""", (limit,),
     ).fetchall()
     return [{"id": r["id"], "title": r["title"] or ""} for r in rows]
+
+
+def _parse_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        data = llm.extract_json(raw)
+        if isinstance(data, dict):
+            return data
+        raise ValueError(f"模型输出不是合法 JSON：{raw[:80]}")
+    return {}
 
 
 def run(
@@ -209,7 +224,7 @@ def run(
         try:
             raw, _u = provider.tag_batch(
                 prompt.build_segment_messages(c["title"], msgs, vocab), max_tokens=2500)
-            data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            data = _parse_json(raw)
             st = apply_segments(con, c["id"], msgs, data)
         except Exception:
             # 单场失败不能炸掉整批：失败计数后跳过，下一轮会重新排队。
@@ -227,11 +242,13 @@ def mark_cold_before(con: sqlite3.Connection, boundary_iso: str) -> int:
 
     边界 = `search.segment_start_iso()` 算出的清醒段起点。睡了一觉之后，
     上一段就转冷了——但**整理不在这一刻做**，只入队，等闲时（谷价时段）批量跑。
-    只收**还没打过标**的会话：已整理过的不再排一次，避免重复烧调用。
+    只收**还没打过标**且非静音/非任务的会话：已整理过的不再排一次，避免重复烧调用。
     """
     rows = con.execute(
         """SELECT c.id FROM conversations c
             WHERE c.state = 'active'
+              AND COALESCE(c.no_recall, 0) = 0
+              AND c.source <> 'task'
               AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
               AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id
                                AND (m2.created_at IS NULL OR m2.created_at >= ?))
@@ -304,7 +321,7 @@ def rerun_one(con: sqlite3.Connection, provider, conversation_id: int) -> dict:
         raw, _u = provider.tag_batch(
             prompt.build_segment_messages(row["title"] or "", msgs, vocab),
             max_tokens=2500)
-        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        data = _parse_json(raw)
         st = apply_segments(con, conversation_id, msgs, data)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "reason": str(e), "dropped": dropped}
@@ -330,7 +347,7 @@ def propose(
         try:
             raw, _u = provider.tag_batch(
                 prompt.build_propose_messages(chunk), max_tokens=1500)
-            data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            data = _parse_json(raw)
         except Exception:
             continue
         for it in (data.get("items") or [])[:16]:
@@ -385,7 +402,7 @@ def _merge_once(provider, candidates: list[dict]) -> list[dict]:
     try:
         raw, _u = provider.tag_batch(
             prompt.build_consolidate_messages(candidates), max_tokens=4000)
-        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        data = _parse_json(raw)
     except Exception:
         return candidates
     by_key = {(c["dim"], c["name"]): c for c in candidates}
