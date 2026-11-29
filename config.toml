@@ -35,10 +35,30 @@ temperature_synth  = 0.7
 
 [chat]
 hot_hours       = 24          # 找不到睡眠边界时的回退窗口
-hot_max_tokens  = 0           # 0 = 不截断（热记忆整段注入）；正数才限制
+hot_max_tokens  = 4000        # 热段保险丝：0 = 不截断；正数从最早条丢弃（仍可检索）
 sleep_gap_hours = 6           # 间隔≥6h 才可能算"睡了一觉"
 sleep_window    = "01:00-08:00"  # 睡眠窗口：间隔要和它重叠才算睡过（按你的作息改）
 sleep_min_overlap_hours = 2   # 与窗口至少重叠 2 小时，防边缘误判
-hits_limit      = 8           # 召回上限（证据门再从里面挑）
+hits_limit      = 8           # 召回上限
 hit_max_tokens  = 300         # 单条命中上限
-gate_enabled    = true        # 证据门：命中不等于够用，先判再答
+
+[cold]
+# 转冷之后自动整理（切段 + 打标）。
+# auto = true 时，一轮对话结束会顺手跑一点点（适合不常驻的用法）。
+auto = true
+limit = 2                 # 对话轮次里每次最多整理几场
+interval_hours = 6        # 两次顺手整理之间至少隔多久
+
+# 常驻形态（python -m pmem serve）用的值：
+# 常驻时建议把上面的 auto 改成 false——否则白天每轮对话后还会顺手整理一点，
+# 就和"睡觉时才整理"的意图冲突了；nightly 管的是定时那一班。
+nightly = true            # 每天到点整理一班
+at = "03:30"              # 每天几点整理一次（本地时间）：仿生 + API 谷价
+nightly_limit = 12        # 一晚上最多整理几场
+tick_seconds = 60         # 心跳间隔：多久看一次表
+
+[serve]
+# 常驻进程的门口：外部（DSH 插件 / 微信适配器 / 你的脚本）通过 HTTP 递消息
+http = true
+host = "127.0.0.1"        # 只监听本机；要跨机器请自己套隧道
+port = 8765
