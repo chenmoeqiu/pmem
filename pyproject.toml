@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pmem"
-version = "0.1.1"
+version = "0.2.0"
 description = "一个禁止向量检索的本地记忆库：原文 + 时间戳 + 标签，每条结论都能点回原话"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "pmem contributors" }]
+authors = [{ name = "chenmoeqiu" }]
 keywords = ["memory", "sqlite", "fts5", "local-first", "no-vector-search"]
 classifiers = [
     "Development Status :: 3 - Alpha",
