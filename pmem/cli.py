@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import (__version__, chat as chatmod, clock, db, entities, export, gate, gaps, llm,
+from . import (__version__, chat as chatmod, clock, db, entities, export, gaps, llm,
               purge, search, store, text)
 
 _TASK_STATUSES = ("queued", "running", "done", "failed", "cancelled")
@@ -457,6 +457,42 @@ def cmd_pending(args, cfg) -> int:
     raise SystemExit("未知的 pending 子命令")
 
 
+def cmd_serve(args, cfg) -> int:
+    """常驻：到点自己整理。
+
+    这是推荐形态——进程自己看表，而不是等系统计划任务或某个宿主来叫它。
+    没到点就每隔 tick 秒看一眼（一次几毫秒的 SQL），到点跑一班，
+    没有可用模型时不盖章，下一轮还会重试。
+    """
+    from . import alarm
+
+    db_path = Path(args.db) if args.db else cfg.path("paths", "db")
+    con = db.open_db(db_path, force=args.force)
+
+    url = None
+    srv = None
+    if not args.once and bool(cfg.get("serve", "http", default=True)):
+        from . import gateway
+        try:
+            srv, _th, url = gateway.serve_in_thread(
+                db_path, cfg,
+                host=cfg.get("serve", "host", default="127.0.0.1"),
+                port=int(cfg.get("serve", "port", default=8765)))
+            print(f"[pmem serve] 门口：{url}  (POST /note /context /daily, GET /health)")
+        except OSError as e:
+            print(f"[pmem serve] 门口没起来（{e}）——只跑闹钟，不影响整理。")
+
+    try:
+        r = alarm.serve(con, cfg, interval=args.interval, ticks=args.ticks,
+                        once=args.once)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+    if r.get("skipped"):
+        print(f"未整理：{r['skipped']}")
+    return 0 if r.get("ok", True) else 1
+
+
 def cmd_daily(args, cfg) -> int:
     """闲时整理：把转冷的会话切段 + 打标。
 
@@ -645,6 +681,7 @@ def cmd_ask(args, cfg) -> int:
             "kind": r.kind,
             "reply": r.reply,
             "domain": r.decision.domain,
+            "record": r.decision.record,
             "need_recall": r.decision.need_recall,
             "keywords": r.decision.keywords,
             "ambiguous": r.decision.ambiguous,
@@ -653,12 +690,6 @@ def cmd_ask(args, cfg) -> int:
             "hits": len(r.hits),
             "latency_ms": r.decision.latency_ms,
             "provider": provider.name,
-            "gate": None if r.gate is None else {
-                "sufficient": r.gate.sufficient,
-                "used": r.gate.used,
-                "missing": r.gate.missing,
-                "next": r.gate.next_action,
-            },
         }, ensure_ascii=False, indent=2))
         return 0
 
@@ -668,12 +699,6 @@ def cmd_ask(args, cfg) -> int:
           f"关键词={r.decision.keywords or '无'} 来源={r.decision.source}")
     print(f"  · 类型：{r.kind}  召回 {r.retrieved or len(r.hits)} 条 / 采用 {len(r.hits)} 条  "
           f"用时 {r.decision.latency_ms}ms  provider={provider.name}")
-    if r.gate is not None:
-        state = "充足" if r.gate.sufficient else "不足"
-        used = r.gate.used or []
-        print(f"  · 证据门：{state}  采用 {used or '无'} 条  next={r.gate.next_action}")
-        if r.gate.missing:
-            print(f"  · 缺口：{r.gate.missing}")
     if r.decision.reason:
         print(f"  · 理由：{r.decision.reason}")
     return 0
@@ -756,15 +781,10 @@ def cmd_log(args, cfg) -> int:
         print("还没有路由记录。")
         return 0
     for r in reversed(rows):
-        g = r.get("gate_sufficient")
-        gate_txt = "未启用" if g is None else ("充足" if g else "不足")
         print(f"\n[{r['created_at_local']}] {r['domain']:<6} "
-              f"recall={r['need_recall']} hits={r['hits']} src={r['source']} "
-              f"证据门={gate_txt}")
+              f"recall={r['need_recall']} hits={r['hits']} src={r['source']}")
         print(f"  输入：{r['input_preview']}")
         print(f"  关键词：{r['keywords']}  理由：{r['reason']}")
-        if g is not None:
-            print(f"  门：used={r.get('gate_used')} missing={r.get('gate_missing') or '—'}")
     return 0
 
 
@@ -780,11 +800,8 @@ def cmd_context(args, cfg) -> int:
     if args.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
         return 0
-    print(f"# 路由：{r['domain']} recall={r['need_recall']} "
+    print(f"# 路由：{r['domain']} record={r['record']} recall={r['need_recall']} "
           f"关键词={r['keywords'] or '无'} 召回 {r['retrieved']} 条 / 采用 {r['used']} 条")
-    if r["gate_sufficient"] is not None:
-        print(f"# 证据门：{'充足' if r['gate_sufficient'] else '不足'} "
-              f"{r['gate_missing'] or ''}".rstrip())
     print()
     for m in r["messages"]:
         print(f"--- {m['role']} ---")
@@ -1024,14 +1041,22 @@ def cmd_verify(args, cfg) -> int:
         add("时间精度不撒谎", fake == 0 and missing == 0,
             f"unknown 却有时间的={fake}, message 却无时间的={missing}")
 
-        # 6.5 证据门规则（纯函数，不调模型）
-        v_fake = gate.validate({"sufficient": True, "used": [], "next": "answer"}, 3)
-        v_ok = gate.validate({"sufficient": True, "used": [2], "next": "answer"}, 3)
-        v_bad_ref = gate.validate({"sufficient": True, "used": [9], "next": "answer"}, 3)
-        gate_ok = (v_fake.sufficient is False and v_ok.sufficient is True
-                   and v_bad_ref.sufficient is False)
-        add("证据门代码强制", gate_ok,
-            "空 used 判不足 / 越界 ref 判不足 / 正常引证放行")
+        # 6.5 工作域热窗隔离（work 不注入闲聊热窗，casual 正常注入）
+        from . import ports as _ports
+        iso_db = db.open_db(work / "iso.db", force=True)
+        try:
+            _ports.note(iso_db, cfg, text="今天吃了碗牛肉面", role="user", source="live")
+            off_prov = llm.OfflineProvider()
+            c_casual = _ports.build_context(iso_db, cfg, off_prov, "这朵云真好看")
+            c_work = _ports.build_context(iso_db, cfg, off_prov, "帮我优化这段 python 代码")
+            iso_ok = ("牛肉面" in c_casual["hot_text"]
+                      and c_work["domain"] == "work"
+                      and c_work["hot_text"] == "")
+            add("工作域热窗隔离", iso_ok,
+                f"casual热窗={'有' if c_casual['hot_text'] else '空'} / "
+                f"work热窗={'空' if not c_work['hot_text'] else '泄漏'}")
+        finally:
+            iso_db.close()
 
     # 7 purge 穿透（唯一的破坏性操作；必须在临时库上验，绝不碰真库）
         pdir = work / "purge"
@@ -1049,24 +1074,32 @@ def cmd_verify(args, cfg) -> int:
             store.store_attachment(
                 pcon, pmedia, data=b"purge-probe-bytes", orig_name="p.txt",
                 when_iso=clock.now_utc_iso(), message_id=mid, conversation_id=cid)
+            # 同时挂一段派生标签与冷队列，验证 purge 穿透派生层（不留标题/标签泄露）
+            from . import tagging as _tagging
+            _tagging.add_tag(pcon, "探针机构", dimension="机构", state="approved")
+            _tagging.apply_segments(pcon, cid, [{"seq": 1, "role": "user", "content": "x"}],
+                                    {"segments": [{"from": 1, "to": 1, "title": "探针段标题",
+                                                   "tags": [{"dim": "机构", "name": "探针机构"}]}]})
             before = search.search(pcon, cfg, "探针句", limit=5)
             apath = pcon.execute("SELECT path FROM attachments WHERE message_id = ?",
                                  (mid,)).fetchone()["path"]
             abspath = pmedia / apath
-            purge.purge_message(pcon, pmedia, mid, hard_files=True)
+            purge.purge_conversation(pcon, pmedia, cid, hard_files=True)
             after = search.search(pcon, cfg, "探针句", limit=5)
             row = pcon.execute("SELECT state, content FROM messages WHERE id = ?",
                                (mid,)).fetchone()
             astate = pcon.execute("SELECT state FROM attachments WHERE message_id = ?",
                                   (mid,)).fetchone()["state"]
+            seg_left = pcon.execute("SELECT COUNT(*) FROM segments WHERE conversation_id = ?",
+                                    (cid,)).fetchone()[0]
             logged = pcon.execute("SELECT COUNT(*) FROM purge_log WHERE target_id = ?",
-                                  (mid,)).fetchone()[0]
+                                  (cid,)).fetchone()[0]
             ok = (len(before) == 1 and len(after) == 0 and row["state"] == "purged"
                   and (row["content"] or "") == "" and astate == "purged"
-                  and not abspath.exists() and logged == 1)
+                  and seg_left == 0 and not abspath.exists() and logged == 1)
             add("purge 穿透四层", ok,
                 f"索引 {len(before)}→{len(after)} 条｜消息={row['state']}｜附件={astate}"
-                f"｜文件已删={not abspath.exists()}｜审计={logged}")
+                f"｜段残留={seg_left}｜文件已删={not abspath.exists()}｜审计={logged}")
         finally:
             pcon.close()
 
@@ -1380,6 +1413,14 @@ def build_parser() -> argparse.ArgumentParser:
     dy.add_argument("--dry", action="store_true", help="只看队列，不动")
     dy.add_argument("--offline", action="store_true")
     dy.set_defaults(func=cmd_daily)
+
+    sv = sub.add_parser(
+        "serve",
+        help="常驻：每天到点自己整理（推荐形态；不依赖系统计划任务）")
+    sv.add_argument("--once", action="store_true", help="只看一次表：到点就跑一班然后退出")
+    sv.add_argument("--interval", type=float, default=None, help="心跳间隔秒数（默认取配置 60）")
+    sv.add_argument("--ticks", type=int, default=0, help="跑够几次心跳就停（测试用）")
+    sv.set_defaults(func=cmd_serve)
 
     cv = sub.add_parser("conv", help="会话开关：设为默认不调用（除非当前这句话点到触发词）")
     cvsub = cv.add_subparsers(dest="action", required=True)

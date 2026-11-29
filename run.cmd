@@ -28,15 +28,27 @@ exit /b %errorlevel%
 exit /b %errorlevel%
 
 :use_py
-py -3.13 -m pmem %* 2>nul
-if %errorlevel%==0 exit /b 0
-py -3.12 -m pmem %* 2>nul
-if %errorlevel%==0 exit /b 0
-py -3.11 -m pmem %* 2>nul
-if %errorlevel%==0 exit /b 0
+py -3.13 -c "import sys" 2>nul
+if %errorlevel%==0 goto run_313
+py -3.12 -c "import sys" 2>nul
+if %errorlevel%==0 goto run_312
+py -3.11 -c "import sys" 2>nul
+if %errorlevel%==0 goto run_311
 rem none of 3.11-3.13 worked; fall through to a plain python so the user
 rem sees the real error instead of a silent failure
 goto use_plain
+
+:run_313
+py -3.13 -m pmem %*
+exit /b %errorlevel%
+
+:run_312
+py -3.12 -m pmem %*
+exit /b %errorlevel%
+
+:run_311
+py -3.11 -m pmem %*
+exit /b %errorlevel%
 
 :use_plain
 python -m pmem %*

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -42,16 +44,17 @@ DEFAULTS: dict[str, Any] = {
     },
     "chat": {
         "hot_hours": 24,        # 找不到睡眠边界时的回退窗口
-        "hot_max_tokens": 0,    # 0 = 不截断（热记忆 = 整段注入）；正数才限制
+        "hot_max_tokens": 4000,  # 热段保险丝：超了从最早丢（原文不动，仍可检索）
         "sleep_gap_hours": 6,   # 间隔≥这么久才可能算"睡了一觉"
         "sleep_window": "01:00-08:00",   # 睡眠窗口：间隔必须与它重叠才判为睡眠
         "sleep_min_overlap_hours": 2,    # 与窗口的最小重叠小时数（防边缘误判）
-        "hits_limit": 8,        # 召回上限（证据门再从里面挑）
+        "hits_limit": 8,        # 召回上限
         "hit_max_tokens": 300,  # 单条命中最多占多少
-        "gate_enabled": True,   # 证据门：命中不等于够用，先判再答
         # 人设/语气：默认读项目根下的 persona.md（gitignore）。
         # 想临时试别的语气，直接在 config.toml 里写 persona = "一句描述" 即可覆盖文件。
         "persona_file": "persona.md",
+        # 用户画像：一个文件，你自己维护。原样拼进提示词，不解析不概括。
+        "profile_file": "profile.md",
         "persona": "",
     },
     "cold": {
@@ -59,6 +62,17 @@ DEFAULTS: dict[str, Any] = {
         "auto": True,
         "limit": 2,             # 每次最多整理几场（其余的留给下一轮）
         "interval_hours": 6,    # 两次整理之间至少间隔多久
+        # 常驻形态（pmem serve）用的三个值：
+        "nightly": True,        # 常驻时每天到点整理一班（和 auto 分开：auto 只管"对话结束顺手"）
+        "at": "03:30",          # 每天几点整理（本地时间）。选凌晨 = 仿生 + API 谷价
+        "nightly_limit": 12,    # 一晚上最多整理几场（对话轮次里的 limit 更保守）
+        "tick_seconds": 60,     # 心跳间隔：多久看一次表
+    },
+    # 常驻进程的"门口"：外部通过它递消息、取上下文（只监听本机）
+    "serve": {
+        "http": True,
+        "host": "127.0.0.1",
+        "port": 8765,
     },
 }
 
@@ -68,7 +82,9 @@ def project_root() -> Path:
 
 
 def _merge(base: dict, override: dict) -> dict:
-    out = dict(base)
+    # 必须深拷贝：浅拷贝会让嵌套 dict 与 DEFAULTS 共用同一个对象，
+    # 于是某处 cfg.data["cold"]["auto"] = False 会顺手改掉全局默认值。
+    out = copy.deepcopy(base)
     for k, v in (override or {}).items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
@@ -101,7 +117,7 @@ class Config:
 def load(config_path: Path | None = None) -> Config:
     root = project_root()
     cfg_file = config_path or (root / "config.toml")
-    data = DEFAULTS
+    data = copy.deepcopy(DEFAULTS)
     if cfg_file.exists():
         with cfg_file.open("rb") as f:
             data = _merge(DEFAULTS, tomllib.load(f))
