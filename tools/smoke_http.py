@@ -78,7 +78,7 @@ def main() -> int:
     ok = True
     for text, expect in cases:
         r = sess.respond(text)
-        has_hot = "最近对话（热记忆）" in r.reply
+        has_hot = "最近这段对话" in r.reply
         print(f"\n你> {text}")
         print(f"它> {r.reply}")
         # retrieved = 检索命中数（门之前）；hits = 门放行给生成器的那几条

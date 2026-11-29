@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BASE_ROUTER = {
     "domain": "casual",
-    "need_recall": False,
-    "keywords": [],
+    "record": True,
+    "queries": [],
     "ambiguous": False,
     "reason": "mock",
 }
@@ -26,13 +26,14 @@ BASE_ROUTER = {
 def route_for(user_text: str) -> dict:
     r = dict(BASE_ROUTER)
     if "论文" in user_text:
-        r.update(domain="work", need_recall=False, keywords=[],
-                 reason="mock: 工作任务，不需要回溯")
+        r.update(domain="work", record=False, queries=[],
+                 reason="mock: 工作任务，隔离热窗")
     elif "那件事" in user_text:
-        r.update(domain="casual", need_recall=True, keywords=[],
+        r.update(domain="casual", record=True, queries=[],
                  ambiguous=True, reason="mock: 指代不明")
     elif "000000" in user_text:
-        r.update(domain="casual", need_recall=True, keywords=["000000"],
+        r.update(domain="casual", record=True,
+                 queries=[{"kind": "text", "value": "000000"}],
                  reason="mock: 明确实体 + 回溯信号")
     return r
 

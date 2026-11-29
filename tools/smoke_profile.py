@@ -78,6 +78,16 @@ def main() -> int:
                     all(a["id"] != confirmed["id"] for a in active),
                     f"当前 {len(active)} 条"))
 
+    # 确认一条 derived 状态时，旧的冲突有效状态必须被 superseded
+    d1 = profile.add_fact(con, "偏好", "饮品", "美式", evidence=ids[:1], origin="derived")
+    d2 = profile.add_fact(con, "偏好", "饮品", "手冲", evidence=ids[:1], origin="derived")
+    profile.confirm(con, d1["id"])
+    profile.confirm(con, d2["id"])
+    drinks = profile.list_facts(con, kind="偏好", subject="饮品")
+    results.append(("confirm 自动取代旧冲突状态",
+                    len(drinks) == 1 and drinks[0]["id"] == d2["id"],
+                    f"活跃 {len(drinks)} 条：{[x['value'] for x in drinks]}"))
+
     # 人读视图：导出成 md。表是真相、文件是视图——导出之后文件里必须能读到断言原文。
     out_dir = cfg.path("paths", "db").parent / "_profile_md"
     exp = profile.export_md(con, cfg, out_dir=out_dir)

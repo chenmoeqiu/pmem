@@ -1,4 +1,4 @@
-"""一条命令跑完全部验收（96 项上限）：verify + 8 个 smoke 套件 + 隐私扫描。
+"""一条命令跑完全部验收（134 项上限）：verify + 12 个 smoke 套件 + 隐私扫描。
 
 为什么要有这个文件：
 "改完必须全跑"这句话，靠人记着的成本太高——而少跑一条，基线就不存在了。
@@ -44,12 +44,16 @@ EXPECTED = {
     "verify": (7, 9),
     "smoke_task": 8,
     "smoke_tag": 22,
-    "smoke_ports": 16,
+    "smoke_ports": 17,
     "smoke_review": 12,
     "smoke_entity": 8,
-    "smoke_profile": 7,
+    "smoke_profile": 8,
     "smoke_images": 7,
     "smoke_infer": 6,
+    "smoke_alarm": 10,
+    "smoke_assembly": 14,
+    "smoke_mcp": 5,
+    "smoke_gateway": 11,
     "check_privacy": 1,
 }
 

@@ -82,7 +82,7 @@ HOLDOUT: list[tuple[str, bool]] = [
     ("我该选哪个", True),
     ("解释一下什么是电容", False),
     ("帮我把这段话翻译成英文", False),
-    ("己市有哪些值得去的博物馆", False),
+    ("杭州有哪些值得去的博物馆", False),
 ]
 
 SEARCH_TOOL = [{

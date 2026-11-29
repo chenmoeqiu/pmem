@@ -45,7 +45,44 @@ PATTERNS = [
 ]
 
 
+def _tracked() -> list[Path] | None:
+    """优先只扫 **git 跟踪的文件**：那才是"push 出去会公开"的那一份。
+
+    生成出来的本机配置（例如 integrations/dsh-pmem/cordis.patch.yml 里的绝对路径）
+    本来就不该进仓库，扫它只会制造假警报。
+    """
+    import shutil
+    import subprocess
+    exe = shutil.which("git")
+    for cand in (r"C:\Program Files\Git\cmd\git.exe",
+                 r"C:\Program Files\Git\bin\git.exe"):
+        if exe is None and Path(cand).exists():
+            exe = cand
+    if exe is None:
+        return None
+    try:
+        out = subprocess.run([exe, "-C", str(ROOT), "ls-files"],
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace")
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    paths = []
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        p = ROOT / line
+        if p.is_file() and (p.suffix.lower() in TEXT_SUFFIX or p.name.startswith("LICENSE")):
+            paths.append(p)
+    return sorted(paths)
+
+
 def _files() -> list[Path]:
+    tracked = _tracked()
+    if tracked is not None:
+        return tracked
     out = []
     for p in ROOT.rglob("*"):
         if not p.is_file():

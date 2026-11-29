@@ -53,7 +53,7 @@ def main() -> int:
                                      time_precision="message")
     texts = [
         "十月我想去甲省玩一圈，乙市丙市丁市",
-        "住宿我住快捷酒店就行，别太贵",
+        "住宿我住汉庭就行，别太贵",
         "000000 现在还能买吗",
         "分红的时候我在忙，忘了卖",
         "那算了，先观察",
@@ -73,7 +73,7 @@ def main() -> int:
                   {"dim": "任务", "name": "行程规划"}]},
         {"from": 3, "to": 5, "title": "000000 操作", "reason": "",
          "tags": [{"dim": "主题", "name": "投资"},
-                  {"dim": "机构", "name": "某航运公司"}]},
+                  {"dim": "机构", "name": "中远海控"}]},
     ]}
     st = tagging.apply_segments(con, conv, msgs, data)
     results.append(("一段会话切出多段", st["segments"] == 2, f"segments={st['segments']}"))
@@ -101,9 +101,11 @@ def main() -> int:
     con.execute("UPDATE conversations SET no_recall = 1, recall_triggers = '差分机' "
                 "WHERE id = ?", (conv,))
     silent = search.search_multi(con, cfg, ["甲省"], limit=10, mention="今天有点累")
+    silent_tag = search.search_by_tag(con, cfg, "甲省", limit=10)
     loud = search.search_multi(con, cfg, ["甲省"], limit=10,
                                mention="差分机里那个设定还算得通吗")
-    results.append(("不调用的会话默认不出现", len(silent) == 0, f"命中 {len(silent)} 条"))
+    results.append(("不调用的会话默认不出现", len(silent) == 0 and len(silent_tag) == 0,
+                    f"全文 {len(silent)} 条 / 标签(无mention) {len(silent_tag)} 条"))
     results.append(("点到触发词才放行", len(loud) > 0, f"命中 {len(loud)} 条"))
     con.execute("UPDATE conversations SET no_recall = 0, recall_triggers = NULL WHERE id = ?",
                 (conv,))
@@ -166,17 +168,25 @@ def main() -> int:
     results.append(("词汇鸿沟：全文查不到", len(gfts) == 0, f"全文 {len(gfts)} 条"))
     results.append(("词汇鸿沟：标签查得到", len(gtag) >= 1, f"标签 {len(gtag)} 条"))
 
-    # ---- 14/15/16. 转冷入队：睡了一觉之后，边界之前**没打标**的会话才入队
+    # ---- 14/15/16. 转冷入队：睡了一觉之后，边界之前**没打标**的会话才入队（且排除静音会话）
     cconv = store.upsert_conversation(con, source="live", source_id="cold-smoke",
                                       title="待整理的一夜", started_at=clock.now_utc_iso(),
                                       time_precision="message")
     store.add_message(con, conversation_id=cconv, role="user", origin="user",
                       content="睡前说的那段话", created_at="2026-10-03T00:00:00.000Z",
                       time_precision="message", source="live")
+    mconv = store.upsert_conversation(con, source="wechat", source_id="cold-muted",
+                                      title="静音草稿", started_at=clock.now_utc_iso(),
+                                      time_precision="message")
+    store.add_message(con, conversation_id=mconv, role="user", origin="user",
+                      content="不能进整理队列", created_at="2026-10-03T00:00:00.000Z",
+                      time_precision="message", source="wechat")
+    con.execute("UPDATE conversations SET no_recall = 1, recall_triggers = '' WHERE id = ?", (mconv,))
     boundary = clock.window_start_iso(24)
     queued1 = tagging.mark_cold_before(con, boundary)
     pending = tagging.pending_cold(con, limit=50)
-    results.append(("睡眠边界后未打标的旧会话入队", cconv in pending and queued1 >= 1,
+    results.append(("睡眠边界后未打标的旧会话入队（排除静音）",
+                    cconv in pending and mconv not in pending and queued1 >= 1,
                     f"入队 {queued1} 场，队列 {pending}"))
     results.append(("已打标的会话不重复入队", conv not in pending,
                     f"已打标的 conv={conv} 不在队列"))
@@ -238,30 +248,31 @@ def main() -> int:
                     and daily.pending_count(con) == at_once,
                     f"跳过：{str(offline.get('skipped', ''))[:24]}；队列 {at_once}→{daily.pending_count(con)}"))
 
-    # ---- 17. 证据不足时先反问细节，而不是只丢一句"不够"（用户 2026-11-06 的偏好）
+    # ---- 17. 有命中就直接生成：不再有"证据门/先反问"那道短路
+    #         必须用新版 queries 字段，且真正验到【相关历史】里的冷记忆（"第一版"）
     class _StubProvider:
         name = "stub"
+        seen: list | None = None
+
         def classify(self, *a, **k):
-            return ({"domain": "casual", "need_recall": True,
-                     "keywords": ["泽塔协议"], "tags": [], "reason": "stub"},
+            return ({"domain": "casual", "record": True,
+                     "queries": [{"kind": "text", "value": "泽塔协议"}],
+                     "tags": [], "reason": "stub"},
                     {"model": "stub", "tokens_in": 0, "tokens_out": 0})
-        def reconsider(self, *a, **k):
-            return ({"needs_history": False, "keywords": [], "reason": ""},
-                    {"model": "stub", "tokens_in": 0, "tokens_out": 0})
-        def assess(self, q, hits):
-            return ({"sufficient": False, "used": [], "missing": "具体是哪一件事",
-                     "next": "ask_user"},
-                    {"model": "stub", "tokens_in": 0, "tokens_out": 0})
+
         def synthesize(self, m):
-            return "不该走到生成", {"model": "stub", "tokens_in": 0, "tokens_out": 0}
+            _StubProvider.seen = m
+            return "收到", {"model": "stub", "tokens_in": 0, "tokens_out": 0}
 
     from pmem import chat as _chat
     sess = _chat.ChatSession(con, cfg, _StubProvider())
     sess.conversation_id = bconv          # 用含"泽塔协议"的会话，保证有命中
     tr = sess.respond("泽塔协议那件事怎么样了")
-    asked = ("？" in tr.reply) and ("补一个细节" in tr.reply)
-    results.append(("证据不足时先反问细节", asked and tr.kind == "clarify",
-                    f"kind={tr.kind} reply={tr.reply[:34]}…"))
+    hits_msg = next((x["content"] for x in (_StubProvider.seen or [])
+                     if x["content"].startswith("【相关历史】")), "")
+    results.append(("有命中就直接生成（冷记忆真实进入【相关历史】）",
+                    tr.kind == "chat" and tr.retrieved >= 1 and "第一版" in hits_msg,
+                    f"kind={tr.kind} retrieved={tr.retrieved} 命中第一版={'第一版' in hits_msg}"))
 
     con.close()
     for p in (tmp, Path(str(tmp) + "-wal"), Path(str(tmp) + "-shm")):

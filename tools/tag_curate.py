@@ -130,7 +130,7 @@ def main() -> int:
         lines.append("")
 
     # 输出到 docs/：词表来自真实消息（含真实地名/人名/机构名），
-    # 这是**私有仓**的正当产物，要进版本历史。
+    # 这是本地事实的正当产物，要进版本历史。
     # 公开仓不复制这两份（那里由合成样例重新生成），见 docs/DESIGN.md 的说明。
     out = cfg.root / "docs" / "VOCAB_PROPOSAL.md"
     out.parent.mkdir(parents=True, exist_ok=True)

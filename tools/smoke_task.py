@@ -91,7 +91,8 @@ def main() -> int:
     ctx = ports.build_context(con, cfg, prov, "我上次对000000怎么说的")
     after = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     results.append(("context 只读不写库",
-                    before == after and "messages" in ctx and len(ctx["messages"]) == 3,
+                    before == after and "messages" in ctx and len(ctx["messages"]) >= 3
+                    and ctx["messages"][-1]["role"] == "user",
                     f"消息数 {before} -> {after}"))
 
     r = ports.note(con, cfg, text="验收用的一条消息")

@@ -106,7 +106,7 @@ def main() -> int:
     # 1. 外部进程能跑通；重定向输出是合法 UTF-8 JSON
     code, ctx, err = rt.context("我上次说那台相机是什么型号")
     ok = (code == 0 and isinstance(ctx.get("messages"), list)
-          and {"hot_text", "hits_text", "domain", "need_recall", "gate_sufficient"} <= set(ctx))
+          and {"hot_text", "hits_text", "domain", "record", "need_recall"} <= set(ctx))
     results.append(("外部进程能跑通且输出合法 JSON", ok,
                     f"exit={code} keys={len(ctx)}" + ("" if ok else f" err={err[:60]}")))
 
@@ -166,7 +166,7 @@ def main() -> int:
     _c5, ctx5, _ = rt.context("zzqx不可能存在的词组qwe")
     ok = ctx5.get("retrieved") == 0 and not (ctx5.get("hits_text") or "").strip()
     results.append(("查不到就明说（hits 为空）", ok,
-                    f"retrieved={ctx5.get('retrieved')} gate={ctx5.get('gate_sufficient')}"))
+                    f"retrieved={ctx5.get('retrieved')} domain={ctx5.get('domain')}"))
 
     # 8. 上下文预算：字符数不该超过 hot/hit 预算的量级（中文约 1 字≈1 token，给 2 倍余量）
     budget = 2 * ((int(cfg.get("chat", "hot_max_tokens", default=0)) or 1200)
@@ -203,6 +203,21 @@ def main() -> int:
     seen = "再说一句" in (ctx_im.get("hot_text") or "")
     results.append(("IM 的 context 能看到本会话", bool(seen),
                     f"hot 里{'有' if seen else '没有'}刚才那句"))
+
+    # 9b. IM 会话里出现一次 work 任务（record=false）不能永久静音整场会话
+    _c, so_w, _e = rt.call("context", "帮我调试这段 python 报错", "--json", "--offline",
+                           "--source", "qq", "--session", "friend-1")
+    _c, so_after, _e = rt.call("context", "刚才车上到底说了啥", "--json", "--offline",
+                               "--source", "qq", "--session", "friend-1")
+    try:
+        ctx_w = json.loads(so_w)
+        ctx_after = json.loads(so_after)
+    except Exception:
+        ctx_w, ctx_after = {}, {}
+    no_mute = (ctx_w.get("domain") == "work" and ctx_w.get("hot_text") == ""
+               and "再说一句" in (ctx_after.get("hot_text") or ""))
+    results.append(("work 任务隔离热窗且不永久静音 IM 会话", no_mute,
+                    f"work_hot={len(ctx_w.get('hot_text') or '')} after_hot={'再说一句' in (ctx_after.get('hot_text') or '')}"))
 
     # 10. IM 收图：note --attach 把附件挂到那条消息上
     img = workdir / "_port_attach.png"

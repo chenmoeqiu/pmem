@@ -45,8 +45,8 @@ class ContradictionProvider:
     def tag_batch(self, messages, *, max_tokens: int = 900):
         return (json.dumps({"contradictions": [
             {"topic": "手冲咖啡偏好",
-             "old": "我对不加糖手冲咖啡的世界没什么滤镜",
-             "new": "想买一瓶单品试试",
+             "old": "我对纯饮手冲咖啡的世界没什么滤镜",
+             "new": "想买一包单品咖啡试试",
              "why": "从否定到主动购买，态度反转"}]}, ensure_ascii=False),
             {"model": "stub", "tokens_in": 0, "tokens_out": 0})
 
@@ -80,9 +80,9 @@ def main() -> int:
     # 造两场会话：一场更早（手冲咖啡负面），一场最近（想买）
     for sid, title, when, text in (
             ("rv-old", "手冲咖啡初聊", "2026-09-01T12:00:00.000Z",
-             "我对所谓的不加糖手冲咖啡的世界没什么滤镜"),
+             "我对所谓的纯饮手冲咖啡的世界没什么滤镜"),
             ("rv-new", "想买一瓶", clock.now_utc_iso(),
-             "考虑买一瓶单品手冲咖啡试试")):
+             "考虑买一瓶单品手冲试试")):
         cid = store.upsert_conversation(con, source="live", source_id=sid, title=title,
                                        started_at=when, time_precision="message")
         store.add_message(con, conversation_id=cid, role="user", origin="user",
@@ -101,7 +101,7 @@ def main() -> int:
 
     if items:
         item_id = items[0]["id"]
-        review.answer(con, item_id, "这是同一个人，之前只是说不追求不加糖")
+        review.answer(con, item_id, "这是同一个人，之前只是说不追求纯饮")
         after_answer = review.list_pending(con, status="open", limit=50)
         rec = [x for x in after_answer if x["id"] == item_id]
         ok = bool(rec) and rec[0]["answer"] and rec[0]["status"] == "open"
