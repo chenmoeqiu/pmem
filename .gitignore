@@ -28,13 +28,11 @@ _backups/
 # 自己的人设（属于个人偏好，仓库里只留 persona.example.md）
 persona.md
 
-# 隐私词表（它本身就是敏感信息；check_privacy 会读它，但它不进仓库）
-privacy_terms.txt
-
-# 从真实数据长出来的词表提案（属于某个人的数据，不进仓库）
-docs/VOCAB_PROPOSAL.md
-docs/vocab_add.cmd
-
 # 调试/临时产物（写探针脚本时容易漏删）
 *.out
 .*.py
+
+# 本机生成的 DSH bundle 配置（含绝对路径）
+integrations/dsh-pmem/cordis.patch.yml
+# 用户画像（个人内容，不进仓库）
+profile.md
