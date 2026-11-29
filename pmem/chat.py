@@ -1,9 +1,8 @@
-"""对话链路：路由 -> 检索/热窗 -> 生成 -> 落库。
+"""对话链路：路由 -> 检索/热窗 -> 组装 -> 生成 -> 落库。
 
-三条支路，行为完全不同：
-- 闲聊：注入热窗（最近 24h 整段），不带冷记忆
-- 工作：**不注入热窗**（上下文隔离），需要时只带检索命中
-- 歧义：不回答，先带候选反问
+只有一条主路：材料（画像 + 热段 + 检索命中）都摆到模型面前，由它决定怎么用。
+不在代码里判"证据够不够"、也不在代码里替模型反问——那两件事曾经把
+"帮我看看这个 JD"这类请求拦住（见 docs/REQUIREMENTS.md 第 2 节）。
 """
 
 from __future__ import annotations
@@ -13,12 +12,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import clock, gate, prompt, route, search, store
+from . import clock, prompt, route, search, store
 from .config import Config
 
 KIND_CHAT = "chat"
-KIND_CLARIFY = "clarify"
-KIND_NOT_FOUND = "not_found"
+KIND_NOT_FOUND = "not_found"   # 只在手动 /recall 没命中时用
 
 
 @dataclass
@@ -28,7 +26,6 @@ class TurnResult:
     decision: route.Decision
     hits: list[dict[str, Any]] = field(default_factory=list)
     conversation_id: int | None = None
-    gate: Any = None
     retrieved: int = 0
 
 
@@ -44,7 +41,6 @@ class ChatSession:
         self.provider = provider
         self.off = float(cfg.get("runtime", "utc_offset_hours", default=8))
         self.conversation_id: int | None = None
-        self._pending: dict[str, Any] | None = None
         # 上一轮"顺手整理"的结果（没触发时是 skipped），给调用方看用
         self.last_daily: dict[str, Any] | None = None
 
@@ -90,56 +86,6 @@ class ChatSession:
                 self.last_daily = {"ok": False, "error": type(e).__name__}
         return mid
 
-    # ------------------------------------------------------------ 候选
-
-    def _recent_conversations(self, days: int = 21, limit: int = 3) -> list[dict[str, Any]]:
-        """为"那件事"这类指代，捞出最近几场对话当候选锚点。"""
-        since = clock.window_start_iso(days * 24)
-        cid = self.ensure_conversation()
-        rows = self.con.execute(
-            """
-            SELECT m.conversation_id, c.title, MAX(m.created_at) AS last_at
-              FROM messages m JOIN conversations c ON c.id = m.conversation_id
-             WHERE m.state = 'active' AND m.role = 'user'
-               AND m.created_at >= ? AND m.conversation_id <> ?
-             GROUP BY m.conversation_id
-             ORDER BY last_at DESC LIMIT ?
-            """,
-            (since, cid, limit),
-        ).fetchall()
-        out = []
-        for r in rows:
-            last = self.con.execute(
-                "SELECT content, created_at FROM messages WHERE conversation_id = ? "
-                "AND role = 'user' AND state = 'active' ORDER BY seq DESC LIMIT 1",
-                (r["conversation_id"],),
-            ).fetchone()
-            if not last:
-                continue
-            out.append({
-                "conversation_id": r["conversation_id"],
-                "conversation_title": r["title"],
-                "content": last["content"],
-                "created_at_local": clock.local_str(last["created_at"], self.off),
-            })
-        return out
-
-    def _conversation_context(self, conversation_id: int, limit: int = 6) -> list[dict[str, Any]]:
-        rows = self.con.execute(
-            """SELECT m.content, m.created_at, c.title AS conversation_title
-                 FROM messages m JOIN conversations c ON c.id = m.conversation_id
-                WHERE m.conversation_id = ? AND m.state = 'active'
-                ORDER BY m.seq DESC LIMIT ?""",
-            (conversation_id, limit),
-        ).fetchall()
-        return [{
-            "content": r["content"],
-            "created_at": r["created_at"],
-            "created_at_local": clock.local_str(r["created_at"], self.off),
-            "conversation_title": r["conversation_title"],
-            "score": 0.0,
-        } for r in reversed(rows)]
-
     # ------------------------------------------------------------ 主流程
 
     def _vocab_names(self) -> list[str]:
@@ -151,163 +97,133 @@ class ChatSession:
             self._vocab = vocab
         return vocab
 
+    def _gather(self, user_text: str, *, force_recall: bool = False,
+                touch_boundary: bool = True) -> dict[str, Any]:
+        """路由 + 检索 + 组装。**不写消息**，两个入口（respond / preview）共用这一份。"""
+        # 1. 热记忆边界 = 当前"清醒段"的起点。注入与检索排除必须**同源**，
+        #    否则会出现"既没注入又查不到"的空洞（滑出去的内容必须可检索）。
+        since = search.segment_start_iso(self.con, self.cfg)
+        if since:
+            if touch_boundary:
+                # 睡了一觉：上一段转冷，只入队；真正的切段+打标留到闲时（谷价时段）
+                from . import tagging
+                tagging.mark_cold_before(self.con, since)
+        else:
+            since = clock.window_start_iso(
+                int(self.cfg.get("chat", "hot_hours", default=24)))
+
+        # 2. 路由 = 规划器：给它"可查清单"，由它决定 domain（工作隔离）、record 与要查什么
+        from . import catalog
+        cat = catalog.build(self.con, self.cfg)
+        d = route.decide(self.provider, user_text, self._recent(),
+                         vocab=self._vocab_names(), catalogue=cat,
+                         utc_offset_hours=self.off)
+        if force_recall and not d.queries:
+            d.queries = [{"kind": "text", "value": user_text[:20]}]
+            d.reason = (d.reason + "｜手动强制检索").strip("｜")
+
+        # domain=work 时做上下文隔离：不注入闲聊热窗，只保留按需检索
+        if d.domain == "work":
+            hot: list[dict[str, Any]] = []
+        else:
+            hot = search.hot_window(
+                self.con, self.cfg,
+                hours=int(self.cfg.get("chat", "hot_hours", default=24)),
+                mention=user_text, since=since,
+            )
+
+        # 3. 按计划执行：查不到就没贡献，不做白名单校验（执行即校验）
+        limit = int(self.cfg.get("chat", "hits_limit", default=8))
+        hits: list[dict[str, Any]] = []
+        for q in (d.queries or []):
+            kind = q.get("kind")
+            value = (q.get("value") or "").strip()
+            if not value:
+                continue
+            if kind == "tag":
+                hits = search.merge_hits(
+                    hits,
+                    search.search_by_tag(self.con, self.cfg, value,
+                                         limit=max(3, limit // 2),
+                                         mention=user_text, exclude_since=since),
+                    limit)
+            elif kind == "text":
+                hits = search.merge_hits(
+                    hits,
+                    search.search_multi(self.con, self.cfg, [value],
+                                        limit=max(3, limit // 2),
+                                        mention=user_text, exclude_since=since,
+                                        since=d.date_from, until=d.date_to),
+                    limit)
+
+        # 计划里只给了时间（"三月五号那天我干了什么"）：按时间窗取
+        if not hits and (d.date_from or d.date_to):
+            hits = search.search_multi(
+                self.con, self.cfg, [user_text[:12]], limit=limit,
+                mention=user_text, exclude_since=since,
+                since=d.date_from, until=d.date_to)
+
+        d.keywords = [q.get("value", "") for q in (d.queries or [])
+                      if q.get("kind") == "text"][:3]
+        d.need_recall = bool(hits)
+
+        # 4. 组装材料（唯一入口）
+        hot_text = prompt.render_hot(
+            hot, int(self.cfg.get("chat", "hot_max_tokens", default=0))
+        )
+        hits_text = prompt.render_hits(
+            hits,
+            int(self.cfg.get("chat", "hits_limit", default=8)),
+            int(self.cfg.get("chat", "hit_max_tokens", default=300)),
+        )
+        # 图片描述作为"相关图片"附在检索结果后面：不占编号，但模型看得到
+        img_terms = [q.get("value", "").strip() for q in (d.queries or [])
+                     if q.get("kind") in ("text", "tag") and q.get("value")]
+        if d.need_recall and img_terms:
+            from . import images as _images
+            img_rows: list[dict[str, Any]] = []
+            seen_img: set[int] = set()
+            for kw in img_terms[:3]:
+                for r in _images.search(self.con, kw, limit=2):
+                    if r["id"] not in seen_img:
+                        seen_img.add(r["id"])
+                        img_rows.append(r)
+            img_text = _images.render(img_rows)
+            if img_text:
+                hits_text = f"{hits_text}\n\n【相关图片】\n{img_text}".strip()
+
+        messages = prompt.build_turn_messages(
+            user_text,
+            persona=prompt.load_persona(self.cfg),
+            profile=prompt.load_profile(self.cfg),
+            hot=hot_text, hits=hits_text,
+            now_line=prompt.current_time_line(self.off),
+        )
+        return {"decision": d, "hits": hits, "hot_text": hot_text,
+                "hits_text": hits_text, "messages": messages, "since": since}
+
+    def preview(self, user_text: str, *, force_recall: bool = False) -> dict[str, Any]:
+        """只算上下文、不写库。给运行时（context 出口）用。"""
+        text = (user_text or "").strip()
+        if not text:
+            raise ValueError("空输入")
+        return self._gather(text, force_recall=force_recall, touch_boundary=False)
+
     def respond(self, user_text: str, *, force_recall: bool = False) -> TurnResult:
         user_text = (user_text or "").strip()
         if not user_text:
             raise ValueError("空输入")
 
-        # 1. 热记忆边界 = 当前"清醒段"的起点。注入与检索排除必须**同源**，
-        #    否则会出现"既没注入又查不到"的空洞（滑出去的内容必须可检索）。
-        since = search.segment_start_iso(self.con, self.cfg)
-        if since:
-            # 睡了一觉：上一段转冷，只入队；真正的切段+打标留到闲时（谷价时段）
-            from . import tagging
-            tagging.mark_cold_before(self.con, since)
-        else:
-            since = clock.window_start_iso(
-                int(self.cfg.get("chat", "hot_hours", default=24)))
-        hot = search.hot_window(
-            self.con, self.cfg, hours=int(self.cfg.get("chat", "hot_hours", default=24)),
-            mention=user_text, since=since,
-        )
+        g = self._gather(user_text, force_recall=force_recall)
+        d = g["decision"]
+        hits = [h for h in g["hits"]]
+        messages = g["messages"]
 
-        # 2. 澄清的后续：用户回了序号
-        pending = self._pending
-        self._pending = None
-        if pending and user_text.strip() in {str(i) for i in range(1, 5)}:
-            idx = int(user_text.strip()) - 1
-            cands = pending["candidates"]
-            if 0 <= idx < len(cands):
-                return self._answer_candidate(cands[idx], pending["question"])
-
-        # 3. 路由（带上已批准词表，让模型选标签：标签是检索主路径）
-        d = route.decide(self.provider, user_text, self._recent(),
-                         vocab=self._vocab_names())
-        if force_recall:
-            d.need_recall = True
-            d.reason = (d.reason + "｜手动强制检索").strip("｜")
-            if not d.keywords:
-                d.keywords = [user_text[:20]]
-
-        uid = self._add("user", user_text)
-
-        # 4. 检索：标签为主路径 + 全文兜底；只排除热记忆那一段（不排除整场会话）
-        hits: list[dict[str, Any]] = []
-        if d.need_recall:
-            limit = int(self.cfg.get("chat", "hits_limit", default=8))
-            if d.keywords:
-                hits = search.search_multi(
-                    self.con, self.cfg, d.keywords, limit=limit,
-                    mention=user_text, exclude_since=since,
-                )
-            tag_hits: list[dict[str, Any]] = []
-            for tg in (d.tags or [])[:4]:
-                tag_hits += search.search_by_tag(
-                    self.con, self.cfg, tg, limit=max(3, limit // 2),
-                    mention=user_text, exclude_since=since)
-            if tag_hits:
-                hits = search.merge_hits(hits, tag_hits, limit)
-            hits = [h for h in hits if h["id"] != uid]
-            # 一个关键词如果一条都没命中，说明它不是实体（例如"送朋友礼物"），
-            # 从词表里剔掉，免得污染后续的证据门和日志
-            matched = {h.get("matched_keyword") for h in hits}
-            kept = [k for k in d.keywords if k in matched]
-            if kept and len(kept) != len(d.keywords):
-                d.keywords = kept
-
-        # 5. 歧义分支：先问，不答。但要区分两类歧义——
-        #    要回溯历史的（"那件事"）用候选反问；
-        #    不要回溯的（"这篇论文"没说是哪篇）只问缺的对象。
-        if d.ambiguous:
-            if d.need_recall:
-                cands = self._recent_conversations()
-                question = prompt.clarify_question(cands, user_text)
-                self._pending = {"candidates": cands, "question": user_text}
-                hits_for_log = len(cands)
-            else:
-                question = prompt.clarify_missing_object(d.domain, user_text)
-                cands = []
-                hits_for_log = 0
-            self._add("assistant", question)
-            route.log_decision(
-                self.con, conversation_id=self.conversation_id,
-                user_text=user_text, d=d, hits=hits_for_log,
-            )
-            return TurnResult(question, KIND_CLARIFY, d, cands, self.conversation_id)
-
-        # 6. 要回溯但没命中：明说，不编
-        if d.need_recall and not hits:
-            reply = prompt.not_found_reply(user_text, d.keywords)
-            self._add("assistant", reply)
-            route.log_decision(
-                self.con, conversation_id=self.conversation_id,
-                user_text=user_text, d=d, hits=0,
-                gate_sufficient=False, gate_used=[], gate_missing="没有任何命中",
-            )
-            return TurnResult(reply, KIND_NOT_FOUND, d, [], self.conversation_id)
-
-        # 6.5 证据门：命中不等于够用。这一步决定"能不能答"，而不是"怎么答"。
-        verdict = None
-        gated_hits = hits
-        gate_enabled = bool(self.cfg.get("chat", "gate_enabled", default=True))
-        if gate_enabled and hits:
-            try:
-                vraw, vu = self.provider.assess(user_text, hits)
-                verdict = gate.validate(vraw, len(hits))
-                d.tokens_in = (d.tokens_in or 0) + (vu.get("tokens_in") or 0)
-                d.tokens_out = (d.tokens_out or 0) + (vu.get("tokens_out") or 0)
-            except Exception as e:
-                verdict = None  # 门本身失败不阻断对话，但会在日志里体现为 None
-
-            if verdict is not None and not verdict.sufficient:
-                # 用户偏好（2026-11-06）：证据不足时**先反问细节**，而不是只丢一句"不够"。
-                # 指代太模糊（"那家光学公司"）时尤其如此：猜错的代价高于多问一句。
-                reply = prompt.insufficient_ask(verdict.missing, verdict.hint(),
-                                                d.keywords)
-                self._add("assistant", reply)
-                route.log_decision(
-                    self.con, conversation_id=self.conversation_id,
-                    user_text=user_text, d=d, hits=len(hits),
-                    gate_sufficient=False, gate_used=verdict.used,
-                    gate_missing=verdict.missing,
-                )
-                return TurnResult(reply, KIND_CLARIFY, d,
-                                  [hits[i - 1] for i in verdict.used] if verdict.used else [],
-                                  self.conversation_id, gate=verdict, retrieved=len(hits))
-
-            if verdict is not None and verdict.used:
-                # 只把"门的判定里点名要用"的那几条交给生成器，
-                # 这样就不存在"召回 5 条、只引用 2 条"
-                gated_hits = [hits[i - 1] for i in verdict.used]
-
-        # 7. 正常生成
-        hot_text = "" if d.domain == "work" else prompt.render_hot(
-            hot, int(self.cfg.get("chat", "hot_max_tokens", default=0))
-        )
-        hits_text = prompt.render_hits(
-            gated_hits,
-            int(self.cfg.get("chat", "hits_limit", default=8)),
-            int(self.cfg.get("chat", "hit_max_tokens", default=300)),
-        )
-        # 图片描述作为"相关图片"块附在证据后面：不占证据编号，但模型看得到
-        if d.need_recall and d.keywords:
-            from . import images as _images
-            img_rows: list[dict[str, Any]] = []
-            for kw in d.keywords[:3]:
-                img_rows += _images.search(self.con, kw, limit=2)
-            img_text = _images.render(img_rows)
-            if img_text:
-                hits_text = f"{hits_text}\n\n【相关图片】\n{img_text}".strip()
-        messages = prompt.build_chat_messages(
-            user_text=user_text, hot_text=hot_text, hits_text=hits_text,
-            domain=d.domain, gated=verdict is not None and verdict.sufficient,
-            now_line=prompt.current_time_line(self.off),
-            persona=prompt.load_persona(self.cfg),
-        )
+        self._add("user", user_text)
         try:
             t_synth = time.time()
             reply, usage = self.provider.synthesize(messages)
-            # 路由、证据门、生成是三次独立调用，成本必须合并统计
+            # 路由和生成是两次独立调用，成本必须合并统计
             d.tokens_in = (d.tokens_in or 0) + (usage.get("tokens_in") or 0)
             d.tokens_out = (d.tokens_out or 0) + (usage.get("tokens_out") or 0)
             d.latency_ms += int((time.time() - t_synth) * 1000)
@@ -318,37 +234,10 @@ class ChatSession:
         self._add("assistant", reply)
         route.log_decision(
             self.con, conversation_id=self.conversation_id,
-            user_text=user_text, d=d, hits=len(gated_hits),
-            gate_sufficient=None if verdict is None else verdict.sufficient,
-            gate_used=None if verdict is None else verdict.used,
-            gate_missing=None if verdict is None else verdict.missing,
+            user_text=user_text, d=d, hits=len(hits),
         )
-        return TurnResult(reply, KIND_CHAT, d, gated_hits, self.conversation_id,
-                          gate=verdict, retrieved=len(hits))
-
-    def _answer_candidate(self, cand: dict[str, Any], original_question: str) -> TurnResult:
-        hits = self._conversation_context(int(cand["conversation_id"]))
-        hits_text = prompt.render_hits(
-            hits, len(hits), int(self.cfg.get("chat", "hit_max_tokens", default=300))
-        )
-        messages = prompt.build_chat_messages(
-            user_text=original_question, hot_text="", hits_text=hits_text, domain="casual",
-            now_line=prompt.current_time_line(self.off),
-            persona=prompt.load_persona(self.cfg),
-        )
-        try:
-            reply, _ = self.provider.synthesize(messages)
-        except Exception as e:
-            reply = f"（生成失败：{type(e).__name__}）"
-        self._add("assistant", reply)
-        d = route.Decision(domain="casual", need_recall=True, keywords=[],
-                           source="clarify", reason="按候选确认后回答")
-        route.log_decision(
-            self.con, conversation_id=self.conversation_id,
-            user_text=f"[候选确认] {cand.get('conversation_title')}",
-            d=d, hits=len(hits),
-        )
-        return TurnResult(reply, KIND_CHAT, d, hits, self.conversation_id)
+        return TurnResult(reply, KIND_CHAT, d, hits, self.conversation_id,
+                          retrieved=len(hits))
 
     # ------------------------------------------------------------ 手动
 

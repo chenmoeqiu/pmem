@@ -28,12 +28,9 @@ class Provider(Protocol):
     name: str
 
     def classify(self, user_text: str, recent: list[dict],
-                 vocab: list[str] | None = None) -> tuple[dict, dict]:
+                 vocab: list[str] | None = None,
+                 catalogue: str = "") -> tuple[dict, dict]:
         """返回 (决策, 用量)。决策字段见 route.py。"""
-        ...
-
-    def assess(self, question: str, hits: list[dict]) -> tuple[dict, dict]:
-        """证据门：返回 (判定, 用量)。判定字段见 gate.py。"""
         ...
 
     def synthesize(self, messages: list[dict]) -> tuple[str, dict]:
@@ -177,10 +174,12 @@ class HttpProvider:
     # -- 业务
 
     def classify(self, user_text: str, recent: list[dict],
-                 vocab: list[str] | None = None) -> tuple[dict, dict]:
+                 vocab: list[str] | None = None,
+                 catalogue: str = "") -> tuple[dict, dict]:
         from .prompt import build_router_messages, current_time_line
         now_line = current_time_line(float(self.cfg.get("runtime", "utc_offset_hours", default=8)))
-        msgs = build_router_messages(user_text, recent, now_line=now_line, vocab=vocab)
+        msgs = build_router_messages(user_text, recent, now_line=now_line,
+                                     vocab=vocab, catalogue=catalogue)
         raw, usage = self._chat(
             self.model_router, msgs,
             temperature=float(self.cfg.get("llm", "temperature_router", default=0)),
@@ -218,34 +217,6 @@ class HttpProvider:
         model = str(self.cfg.get("llm", "model_vision", default=self.model_router))
         raw, usage = self._chat(model, msgs, temperature=0.0, max_tokens=200)
         return (raw or "").strip(), usage
-
-    def reconsider(self, user_text: str, recent: list[dict]) -> tuple[dict, dict]:
-        """第三档复核：只在"判了不回溯但句子涉及我的处境"时调用。"""
-        from .prompt import build_second_opinion_messages, current_time_line
-        now_line = current_time_line(float(self.cfg.get("runtime", "utc_offset_hours", default=8)))
-        msgs = build_second_opinion_messages(user_text, recent, now_line=now_line)
-        raw, usage = self._chat(
-            self.model_router, msgs,
-            temperature=0.0, json_mode=True, max_tokens=200,
-        )
-        data = extract_json(raw)
-        if data is None:
-            raise LLMError(f"复核输出不是 JSON: {raw[:200]}")
-        return data, usage
-
-    def assess(self, question: str, hits: list[dict]) -> tuple[dict, dict]:
-        from .gate import build_messages
-        from .prompt import current_time_line
-        now_line = current_time_line(float(self.cfg.get("runtime", "utc_offset_hours", default=8)))
-        msgs = build_messages(question, hits, now_line=now_line)
-        raw, usage = self._chat(
-            self.model_router, msgs,
-            temperature=0.0, json_mode=True, max_tokens=260,
-        )
-        data = extract_json(raw)
-        if data is None:
-            raise LLMError(f"证据门输出不是 JSON: {raw[:200]}")
-        return data, usage
 
     def chat_with_tools(
         self, messages: list[dict], tools: list[dict], *,
@@ -315,18 +286,19 @@ class OfflineProvider:
         return sorted(set(segs), key=len, reverse=True)[:2]
 
     def classify(self, user_text: str, recent: list[dict],
-                 vocab: list[str] | None = None) -> tuple[dict, dict]:
+                 vocab: list[str] | None = None,
+                 catalogue: str = "") -> tuple[dict, dict]:
         from .route import _literal_tags
-        text = user_text.lower()
         need_recall = any(w in user_text for w in _RECALL_WORDS)
-        domain = "work" if any(w in text for w in _WORK_WORDS) else "casual"
-        keywords = self._keywords(user_text) if need_recall else []
+        is_work = any(w in user_text.lower() for w in _WORK_WORDS)
+        queries = [{"kind": "text", "value": k}
+                   for k in (self._keywords(user_text) if need_recall else [])]
         vague = any(w in user_text for w in _VAGUE_WORDS)
         return ({
-            "domain": domain,
-            "need_recall": need_recall,
-            "keywords": keywords,
-            "ambiguous": vague and not keywords,
+            "domain": "work" if is_work else "casual",
+            "record": not is_work,
+            "queries": queries,
+            "ambiguous": vague and not queries,
             "tags": _literal_tags(user_text, vocab),
             "reason": "离线规则判定",
         }, {"model": "offline", "tokens_in": 0, "tokens_out": 0})
@@ -339,20 +311,6 @@ class OfflineProvider:
                        hint: str = "") -> tuple[str, dict]:
         """离线不描述：返回空串。**不编造描述**——空着比假的强。"""
         return "", {"model": "offline", "tokens_in": 0, "tokens_out": 0}
-
-    def reconsider(self, user_text: str, recent: list[dict]) -> tuple[dict, dict]:
-        """离线版没有判断力，一律不改判——避免用规则制造新的误判。"""
-        return ({"needs_history": False, "keywords": [], "reason": "离线模式不复核"},
-                {"model": "offline", "tokens_in": 0, "tokens_out": 0})
-
-    def assess(self, question: str, hits: list[dict]) -> tuple[dict, dict]:
-        """离线版的证据门：只用规则——有命中就算够，但要全部用上。"""
-        used = list(range(1, len(hits) + 1))
-        if not hits:
-            return ({"sufficient": False, "used": [], "missing": "没有任何命中",
-                     "next": "stop"}, {"model": "offline", "tokens_in": 0, "tokens_out": 0})
-        return ({"sufficient": True, "used": used, "missing": "", "next": "answer"},
-                {"model": "offline", "tokens_in": 0, "tokens_out": 0})
 
     def synthesize(self, messages: list[dict]) -> tuple[str, dict]:
         return (

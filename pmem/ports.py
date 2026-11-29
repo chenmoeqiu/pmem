@@ -16,7 +16,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import clock, gate, prompt, route, search, store
+from . import clock, store
 from .config import Config
 
 
@@ -62,95 +62,27 @@ def build_context(
     live = (_im_conversation(con, source, session) if session
             else _live_conversation(con, off))
 
-    recent_rows = con.execute(
-        "SELECT role, content FROM messages WHERE conversation_id = ? AND state = 'active' "
-        "ORDER BY seq DESC LIMIT 6", (live,),
-    ).fetchall()
-    recent = [{"role": r["role"], "content": r["content"]} for r in reversed(recent_rows)]
+    # 组装只有一份实现：直接委托给对话链路（见了 chat._gather）。
+    # 以前这里抄了一遍路由/检索/组装，于是改一边漏一边。
+    from . import chat as _chat
 
-    # 热记忆边界 = 当前清醒段起点；注入与检索排除同源，保证"滑出即可检索"
-    since = search.segment_start_iso(con, cfg)
-    if since:
-        from . import tagging as _tagging
-        _tagging.mark_cold_before(con, since)
-    else:
-        since = clock.window_start_iso(int(cfg.get("chat", "hot_hours", default=24)))
-
-    from . import tagging
-    vocab = [t["name"] for t in tagging.vocabulary(con)]
-    d = route.decide(provider, text, recent, vocab=vocab)
-
-    hits: list[dict[str, Any]] = []
-    if d.need_recall:
-        limit = int(cfg.get("chat", "hits_limit", default=8))
-        if d.keywords:
-            hits = search.search_multi(
-                con, cfg, d.keywords, limit=limit,
-                # "默认不调用"的会话：只有用户当前这句话点到触发词才放行
-                mention=text, exclude_since=since,
-            )
-        # 标签是主路径（换个说法也能到），全文只兜型号/编号/人名
-        tag_hits: list[dict[str, Any]] = []
-        for tg in (d.tags or [])[:4]:
-            tag_hits += search.search_by_tag(
-                con, cfg, tg, limit=max(3, limit // 2),
-                mention=text, exclude_since=since)
-        if tag_hits:
-            hits = search.merge_hits(hits, tag_hits, limit)
-
-    verdict = None
-    gated = hits
-    if hits and bool(cfg.get("chat", "gate_enabled", default=True)):
-        try:
-            vraw, _u = provider.assess(text, hits)
-            verdict = gate.validate(vraw, len(hits))
-            if verdict.sufficient:
-                gated = [hits[i - 1] for i in verdict.used] or hits
-            else:
-                gated = []
-        except Exception:
-            verdict = None
-
-    hot = search.hot_window(
-        con, cfg, hours=int(cfg.get("chat", "hot_hours", default=24)),
-        mention=text, since=since,
-    )
-    hot_text = "" if d.domain == "work" else prompt.render_hot(
-        hot, int(cfg.get("chat", "hot_max_tokens", default=0))
-    )
-    hits_text = prompt.render_hits(
-        gated, int(cfg.get("chat", "hits_limit", default=8)),
-        int(cfg.get("chat", "hit_max_tokens", default=300)),
-    )
-    if d.need_recall and d.keywords:
-        from . import images as _images
-        img_rows: list[dict[str, Any]] = []
-        for kw in d.keywords[:3]:
-            img_rows += _images.search(con, kw, limit=2)
-        img_text = _images.render(img_rows)
-        if img_text:
-            hits_text = f"{hits_text}\n\n【相关图片】\n{img_text}".strip()
-
-    messages = prompt.build_chat_messages(
-        user_text=text, hot_text=hot_text, hits_text=hits_text,
-        domain=d.domain, gated=verdict is not None and verdict.sufficient,
-        now_line=prompt.current_time_line(off),
-        persona=prompt.load_persona(cfg),
-    )
+    sess = _chat.ChatSession(con, cfg, provider)
+    sess.conversation_id = live
+    g = sess.preview(text)
+    d = g["decision"]
 
     return {
-        "messages": messages,
-        "hot_text": hot_text,
-        "hits_text": hits_text,
+        "messages": g["messages"],
+        "hot_text": g["hot_text"],
+        "hits_text": g["hits_text"],
         "domain": d.domain,
+        "record": d.record,
         "need_recall": d.need_recall,
         "keywords": d.keywords,
         "tags": d.tags,
         "ambiguous": d.ambiguous,
-        "retrieved": len(hits),
-        "used": len(gated),
-        "gate_sufficient": None if verdict is None else verdict.sufficient,
-        "gate_missing": None if verdict is None else verdict.missing,
+        "retrieved": len(g["hits"]),
+        "used": len(g["hits"]),
         "reason": d.reason,
     }
 
@@ -178,6 +110,9 @@ def note(
     `describe=True` 时顺便写一句话描述（每张一次视觉调用），默认关闭：
     描述可以事后用 `pmem describe` 补，不必在收图时阻塞。
     """
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("缺少 text")
     off = float(cfg.get("runtime", "utc_offset_hours", default=8))
     if conversation_id:
         cid = conversation_id
@@ -185,13 +120,14 @@ def note(
         cid = _im_conversation(con, source or "im", session)
     else:
         cid = _live_conversation(con, off)
+    now_iso = clock.now_utc_iso()
     mid = store.add_message(
         con, conversation_id=cid, role=role, origin=role,
-        content=text, created_at=clock.now_utc_iso(),
+        content=text, created_at=now_iso,
         time_precision="message", source=(source or "live"),
     )
     out: dict[str, Any] = {"message_id": mid, "conversation_id": cid,
-                           "created_at": clock.now_utc_iso()}
+                           "created_at": now_iso}
 
     if attachments:
         media = cfg.path("paths", "media")

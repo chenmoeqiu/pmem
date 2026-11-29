@@ -109,3 +109,4 @@ def make_snippet(content: str, query: str, width: int = 70) -> str:
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(flat) else ""
     return f"{prefix}{flat[start:end]}{suffix}"
+

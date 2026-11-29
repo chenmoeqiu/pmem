@@ -181,9 +181,15 @@ def search(
     exclude_conversation: int | None = None,
     mention: str | None = None,
     exclude_since: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
     weight=None,
 ) -> list[dict[str, Any]]:
     """原文精确检索 + 时间衰减重排。
+
+    `since` / `until` 是**时间范围**（ISO，UTC）：问"某一天/某段时间"时用它，
+    而不是指望日期出现在原文里（原文里通常没有"2026-03-05"这几个字）。
+    
 
     宽召回 -> Python 侧重排，因为 FTS5 内部无法做
     `相关度 × 时间衰减 × 重要性` 这种复合打分。
@@ -231,6 +237,12 @@ def search(
         # 时间未知（created_at 为 NULL）的消息不属于任何热窗，保留可检索。
         sql += " AND (m.created_at IS NULL OR m.created_at < ?)"
         params.append(exclude_since)
+    if since:
+        sql += " AND m.created_at IS NOT NULL AND m.created_at >= ?"
+        params.append(since)
+    if until:
+        sql += " AND m.created_at IS NOT NULL AND m.created_at <= ?"
+        params.append(until)
     sql += " ORDER BY relevance DESC LIMIT ?"
     params.append(recall)
 
@@ -258,6 +270,8 @@ def search_multi(
     exclude_conversation: int | None = None,
     mention: str | None = None,
     exclude_since: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
 ) -> list[dict[str, Any]]:
     """多关键词召回：逐个查、按消息 id 合并、取最高分。
 
@@ -275,7 +289,8 @@ def search_multi(
     for kw in keywords:
         for r in search(con, cfg, kw, limit=per_kw,
                         exclude_conversation=exclude_conversation,
-                        mention=mention, exclude_since=exclude_since):
+                        mention=mention, exclude_since=exclude_since,
+                        since=since, until=until):
             prev = merged.get(r["id"])
             if prev is None or r["score"] > prev["score"]:
                 r["matched_keyword"] = kw
@@ -284,10 +299,72 @@ def search_multi(
     return out[:limit]
 
 
+def search_by_dimension(
+    con: sqlite3.Connection,
+    cfg: Config,
+    dimension: str,
+    *,
+    limit: int = 6,
+    exclude_since: str | None = None,
+    mention: str | None = None,
+) -> list[dict[str, Any]]:
+    """按**维度**召回：`主题`/`地点`/`机构`/`人物`/`任务`/`情绪` 里的某一维。
+
+    为什么需要它：用户问"温德姆是什么体系的"时，这句话里没有任何关于他自己的词，
+    关键词检索必然一无所获；但过去那些关于酒店/旅行的记录在"主题"或"地点"维度下，
+    按维度取就能取到——这是标签方案相对向量 RAG 的真正优势（能按维度取，不只是语义相近）。
+
+    返回段的起始消息（段是话题单位，比单条消息更像"一件事"）。
+    """
+    off = cfg.get("runtime", "utc_offset_hours", default=8)
+    sql = """
+        SELECT m.id, m.conversation_id, m.role, m.content, m.created_at,
+               c.title AS conversation_title, s.title AS segment_title,
+               t.name AS matched_tag
+          FROM segment_tags st
+          JOIN tags t   ON t.id = st.tag_id
+          JOIN segments s ON s.id = st.segment_id
+          JOIN messages m ON m.conversation_id = s.conversation_id
+                          AND m.seq BETWEEN s.start_seq AND s.end_seq
+          JOIN conversations c ON c.id = s.conversation_id
+         WHERE t.dimension = ? AND t.state = 'approved'
+           AND s.state = 'active' AND m.state = 'active'
+    """
+    params: list[Any] = [dimension]
+    if exclude_since:
+        sql += " AND (m.created_at IS NULL OR m.created_at < ?)"
+        params.append(exclude_since)
+    muted = muted_conversation_ids(con, mention)
+    if muted:
+        sql += " AND m.conversation_id NOT IN (%s)" % ",".join("?" * len(muted))
+        params.extend(muted)
+    sql += " ORDER BY m.created_at DESC LIMIT ?"
+    params.append(max(int(limit) * 4, 20))
+
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for row in con.execute(sql, params).fetchall():
+        r = _row_to_dict(row)
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"])
+        r["relevance"] = 0.0
+        r["score"] = 0.0
+        r["age_days"] = clock.age_days(r["created_at"])
+        r["created_at_local"] = clock.local_str(r["created_at"], off)
+        r["snippet"] = (r.get("content") or "")[:80]
+        r["matched_dimension"] = dimension
+        out.append(r)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def search_by_tag(
     con: sqlite3.Connection, cfg: Config, tag: str, *,
     dimension: str | None = None, limit: int = 10,
     include_descendants: bool = True,
+    exclude_conversation: int | None = None,
     exclude_since: str | None = None,
     mention: str | None = None,
     weight=None,
@@ -319,7 +396,7 @@ def search_by_tag(
           JOIN messages m  ON m.conversation_id = s.conversation_id
                           AND m.seq BETWEEN s.start_seq AND s.end_seq
           JOIN conversations c ON c.id = m.conversation_id
-         WHERE t.state = 'approved' AND m.state = 'active'
+         WHERE t.state = 'approved' AND s.state = 'active' AND m.state = 'active'
     """
     params: list[Any] = []
     if include_descendants and prefix:
@@ -331,18 +408,21 @@ def search_by_tag(
     if dimension:
         sql += " AND t.dimension = ?"
         params.append(dimension)
+    if exclude_conversation is not None:
+        sql += " AND m.conversation_id <> ?"
+        params.append(exclude_conversation)
     if exclude_since:
         sql += " AND (m.created_at IS NULL OR m.created_at < ?)"
         params.append(exclude_since)
-    muted = muted_conversation_ids(con, mention) if mention is not None else []
+    muted = muted_conversation_ids(con, mention)
     if muted:
         sql += " AND m.conversation_id NOT IN (%s)" % ",".join("?" * len(muted))
         params.extend(muted)
     sql += " ORDER BY m.created_at DESC LIMIT ?"
-    params.append(limit)
+    params.append(max(int(limit) * 4, 40))
 
     rows = con.execute(sql, params).fetchall()
-    out = []
+    by_id: dict[int, dict[str, Any]] = {}
     half_life = float(cfg.get("search", "half_life_days", default=180))
     for r in rows:
         d = _row_to_dict(r)
@@ -357,9 +437,11 @@ def search_by_tag(
         d["weight"] = float(weight(d)) if weight else 1.0
         d["score"] = d["decay"] * d["weight"]
         d["matched_keyword"] = "#" + tag
-        out.append(d)
-    out.sort(key=lambda r: r["score"], reverse=True)
-    return out
+        prev = by_id.get(d["id"])
+        if prev is None or d["score"] > prev["score"]:
+            by_id[d["id"]] = d
+    out = sorted(by_id.values(), key=lambda r: r["score"], reverse=True)
+    return out[:limit]
 
 
 def hot_window(con: sqlite3.Connection, cfg: Config, *, hours: int = 24,
