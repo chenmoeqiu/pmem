@@ -19,7 +19,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import clock, db, tagging
+from . import clock, db, llm, tagging
 
 REVIEW_SYSTEM = """你在做记忆复查。给你两批说法：一批是**最近的**，一批是**更早的**。
 两边都带标签。请只回答一个问题：**有没有前后矛盾的说法？**
@@ -113,7 +113,8 @@ def set_status(con: sqlite3.Connection, item_id: int, status: str) -> dict:
 
 
 def _statements(con: sqlite3.Connection, *, since: str | None,
-                before: str | None, tags: set[str] | None, limit: int) -> list[dict]:
+                before: str | None, tags: set[str] | None, limit: int,
+                utc_offset_hours: float = 8) -> list[dict]:
     """取用户说过的话 + 它所属段的标签。since/before 划定时间范围。"""
     sql = """
         SELECT m.id, m.created_at, m.content, group_concat(DISTINCT t.name) AS tags
@@ -138,7 +139,7 @@ def _statements(con: sqlite3.Connection, *, since: str | None,
         row_tags = set((r["tags"] or "").split(",")) - {""}
         if tags is not None and not (row_tags & tags):
             continue
-        out.append({"id": int(r["id"]), "when": clock.local_str(r["created_at"]),
+        out.append({"id": int(r["id"]), "when": clock.local_str(r["created_at"], utc_offset_hours),
                     "text": (r["content"] or "").replace("\n", " ")[:120],
                     "tags": sorted(row_tags)})
     return out
@@ -152,15 +153,18 @@ def _render(rows: list[dict]) -> str:
 def weekly(con: sqlite3.Connection, cfg, provider, *, days: int = 7,
            limit: int = 25) -> dict:
     """最近 N 天 vs 更早：找同一话题下的矛盾说法。只记录，不改记忆。"""
+    off = float(cfg.get("runtime", "utc_offset_hours", default=8))
     start = clock.window_start_iso(days * 24)
-    recent = _statements(con, since=start, before=None, tags=None, limit=limit)
+    recent = _statements(con, since=start, before=None, tags=None, limit=limit,
+                         utc_offset_hours=off)
     if not recent:
         return {"recent": 0, "older": 0, "new": 0, "items": []}
     tag_pool = set()
     for r in recent:
         tag_pool.update(r["tags"])
     older = _statements(con, since=None, before=start,
-                        tags=tag_pool or None, limit=limit)
+                        tags=tag_pool or None, limit=limit,
+                        utc_offset_hours=off)
 
     msgs = [
         {"role": "system", "content": REVIEW_SYSTEM},
@@ -169,9 +173,8 @@ def weekly(con: sqlite3.Connection, cfg, provider, *, days: int = 7,
             f"【更早的说法】\n{_render(older)}"},
     ]
     raw, _u = provider.tag_batch(msgs, max_tokens=1500)
-    try:
-        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
-    except Exception:
+    data = llm.extract_json(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict):
         return {"recent": len(recent), "older": len(older), "new": 0,
                 "items": [], "error": "模型输出不是 JSON"}
 

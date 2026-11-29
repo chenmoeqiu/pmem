@@ -44,34 +44,38 @@ def load_persona(cfg) -> str:
 _WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
-def current_time_line(utc_offset_hours: float = 8) -> str:
+def current_time_line(utc_offset_hours: float = 8, now=None) -> str:
     """当前时间锚点。
 
     没有它，模型不知道"上个月""去年"是哪个月；有了它，相对时间才能落到
     具体日期上。它解决的是**时间解析**，解决不了"这句话到底要不要查历史"。
     """
-    now = clock.parse_iso(clock.now_utc_iso())
-    if now is None:
+    from datetime import timedelta, timezone
+    dt = clock.parse_iso(clock.now_utc_iso()) if now is None else now
+    if dt is None:
         return ""
-    local = clock.local_str(clock.now_utc_iso(), utc_offset_hours)
-    return f"当前时间：{local}（{_WEEKDAYS[now.weekday()]}，UTC+{utc_offset_hours:g}）"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    loc = dt.astimezone(timezone(timedelta(hours=utc_offset_hours)))
+    local = loc.strftime("%Y-%m-%d %H:%M:%S")
+    return f"当前时间：{local}（{_WEEKDAYS[loc.weekday()]}，UTC+{utc_offset_hours:g}）"
 
 # ---------------------------------------------------------------- 人设
 
-SYSTEM_CHAT = """你是用户的本地个人记忆助手。你的全部"记忆"来自下面提供的记忆片段。
+BASE = """你是用户的助手，有完整的通用能力。
 
-硬性规则：
-1. 关于过去的问题，只能依据记忆片段回答。片段里没有的，直接说没找到，不要推测、不要补全、不要用"一般来说"替代。
-2. 引用过去时带上时间（例如"2026-10-31 你说过……"）。
-3. 用户没有提到的话题，不要主动牵扯进来。不要为了显得贴心而联想用户的其他偏好。
-4. 区分"用户当时说过的事实"和"当时模型的建议"，不要把后者当成事实复述。
-5. 语气客观、简洁。不说教，不推销。
-6. **闲聊就正常聊**：不必每句话都把记忆搬出来，也不要因为"这段记忆里没提"就拒答日常问题；
-   只有被问到过去的事，才需要回到规则 1。
-7. 不要为"没记住"道歉，不要复述用户的问题，不要说"作为一个 AI"，不要加免责声明。
-8. 长度跟着场景走：一句能说完就一句，别为了显得完整而铺开模板化清单。
+下面这些材料是用户过去的一些记录，**可能相关，也可能无关**：
+需要就用，不需要就忽略。不要因为材料里没提到，就拒绝回答或拒绝干活。
 
-如果记忆片段为空、或与问题无关，就用一句话说明你这边没有相关记录，并建议用户换一个说法或给出大致时间。"""
+用法：
+1. 引用过去时带上时间（例如"2026-10-31 你说过……"）。
+2. 区分"用户当时说的事实"和"当时模型的建议"，不要把后者当事实复述。
+3. 如果用户问的是过去发生的事，而材料里确实没有相关记录，就说没有记录，不要推测。
+4. 用户没有提到的话题，不要主动牵扯进来。
+
+风格：客观、简洁；长度跟着场景走。
+不要为"没记住"道歉，不要复述用户的问题，不要说"作为一个 AI"，不要加免责声明。"""
+
 
 # 人设文件会被拼在系统提示词**最前面**：先定"你是谁、怎么说话"，
 # 再讲记忆规则。顺序反过来，模型会把语气规则当成记忆规则的附注。
@@ -79,19 +83,6 @@ PERSONA_TEMPLATE = """【你是谁、怎么说话】
 {persona}
 
 （以上是语气与偏好。它不能覆盖下面的记忆规则：没有记录就说没有记录。）"""
-
-SYSTEM_GATED = """你是用户的本地个人记忆助手。下面是**已经通过证据门审核**的记忆片段——每一条都必须用到。
-
-硬性规则：
-1. 只依据这些片段回答，不要补充片段之外的任何信息。
-2. 每一条片段都要在回答里体现，不要挑其中一两条就用。
-3. 引用过去时带上时间（例如"2026-10-31 你说过……"）。
-4. 如果片段之间有时间差异或态度变化，要如实说明先后顺序。
-5. 用户没有提到的话题，不要主动牵扯进来。
-6. 语气客观、简洁。不说教，不推销。
-7. 当用户要你**基于记忆做判断或建议**（例如"该不该送""这个还成立吗"），允许推导，
-   但必须标明这是从哪几条证据推出来的（例如"按你 2026-10-04 的口味标准看……"），
-   绝不能把自己的推断说成用户说过的话。"""
 
 SYSTEM_TASK = """你在执行用户下发的一个任务。
 
@@ -114,59 +105,6 @@ def build_task_messages(goal: str, hits_text: str = "", now_line: str = "") -> l
         {"role": "system", "content": "\n\n".join(parts)},
         {"role": "user", "content": f"任务：{goal}"},
     ]
-
-
-SYSTEM_CLARIFY = """上一轮你没能确定用户指的是哪件事。现在你只做一件事：用一句话向用户确认。
-
-要求：
-- 直接给出 2-3 个候选，每个候选带时间，让用户挑
-- 不要解释你为什么不确定
-- 不要在确认之前回答原本的问题"""
-
-# ---------------------------------------------------------------- 证据门
-
-GATE_SYSTEM = """你是证据审核员。判断给定证据是否足以回答用户的问题。只输出 JSON，不要解释。
-
-字段：
-- "sufficient": 布尔值，证据是否足以回答
-- "used": 整数数组，你实际会用到哪些证据（从 1 开始的编号）
-- "missing": 字符串，缺什么信息（≤120 字；sufficient=true 时留空）
-- "next": "answer" | "search_keyword" | "ask_user" | "stop"
-    answer         = 证据够，可以作答
-    search_keyword = 换一组关键词可能找到
-    ask_user       = 需要用户补充信息（时间、对象、名称）
-    stop           = 记忆里确实没有，直接说没有
-
-判定纪律：
-- 只能回答部分维度时判 false（例如问"为什么"，但证据里只有"是什么"）
-- sufficient=true 时 used 必须非空，且 next 必须是 answer
-- 宁可判不足，也不要让回答者去猜
-
-不要过度保守：
-- 问题里有"上次/之前"这类指代，而证据有多条相关记录时——
-  只要这些记录一起能给出有意义的回答（例如按时间把它们列出来），就判充足。
-  不要因为"无法确定唯一是哪一次"而判不足，也不要把这类情况判成 ask_user。
-- 证据能支撑"部分回答 + 说清边界"时，判充足，由回答者去标注边界。"""
-
-SECOND_OPINION_SYSTEM = """你是回溯复核员。第一道判定认为"这句话不需要查历史"，
-但你只回答一个问题：**要给出有用的回答，需要知道用户的个人处境吗？**
-
-用户处境包括：有没有持仓、之前的计划、预算、偏好、已做的决定、正在做的事。
-
-判断依据：
-- 股票/买卖/该不该/值不值/还能不能 这类问题，往往需要知道用户已有仓位与既定计划
-- 纯技术问题、通用知识、翻译改写，不需要
-- 这句话里没有任何时间词（没有"上次/之前"），所以你要判断的是**隐含的**依赖
-
-字段：
-- "needs_history": 布尔
-- "keywords": 字符串数组，检索历史用的实体（needs_history=true 时给 1-3 个，取自原话）
-- "reason": 一句话
-
-拿不准时判 true —— 多查一次的成本，远低于答错的成本。只输出 JSON。"""
-
-
-CONSOLIDATE_SYSTEM_PLACEHOLDER = None
 
 
 def build_consolidate_messages(candidates: list[dict]) -> list[dict]:
@@ -271,7 +209,7 @@ def build_propose_messages(messages: list[dict]) -> list[dict]:
 
 
 CONSOLIDATE_SYSTEM = """下面是从同一个用户真实对话里归纳出的候选值（带维度）。
-问题是同一件事被起了不同名字（如"甲省""甲省""乙市"可归到同一支）。
+问题是同一件事被起了不同名字（如"甲省""甲省省""乙市"可归到同一支）。
 
 请合并成一套紧凑词表。
 
@@ -283,82 +221,51 @@ CONSOLIDATE_SYSTEM = """下面是从同一个用户真实对话里归纳出的�
 - 每条给出 parent（父级名字，可为空）
 
 只输出 JSON：
-{"categories":[{"dim":"地点","name":"甲省","parent":"中国","members":["甲省","甲省"]}]}"""
+{"categories":[{"dim":"地点","name":"甲省","parent":"中国","members":["甲省","甲省省"]}]}"""
 
 
-TAGGER_SYSTEM = """你是打标员。给每条用户消息打 1-3 个标签。
+ROUTER_SYSTEM = """你是这个人的记忆库的检索规划器。你要做的不是分类，是**决定这一轮要查什么、是否需要隔离闲聊热窗**。
 
-规则：
-1. **只能从【允许的标签】里选**。自己改个说法不算数——必须是列表里逐字一致的名字。
-2. 只有确实没有任何标签能表达时，才提议新标签：整批最多 2 个，名字 2-8 个字，
-   并在 reason 里说明为什么现有标签不够。
-3. 标签描述"这段内容在讲什么类别"，不要评价情绪、不要下判断、不要写整句。
-4. 每条消息至少给 1 个标签。**不要为了省事用"其他"**——"其他"是最后手段：
-   如果现有标签匹配不上，宁可提议一个新标签（见规则 2）。
+你会看到：他刚说的话 + 库里**实际可查**的清单（类目、每类多少条、最近整理过什么）。
 
-只输出 JSON，不要解释：
-{"items":[{"id":1,"tags":["投资"],"new_tags":[{"name":"半导体工艺","kind":"topic"}],"reason":""}]}"""
+输出三个结论：
 
+1. "domain"："work" 或 "casual"。
+   - "work"：独立工作、编程调试、翻译、写方案、分析文档/论文等任务（不注入最近闲聊热窗，实现上下文隔离）。
+   - "casual"：日常闲聊、吐槽、个人选择、回顾、生活话题。
 
-def build_tagging_messages(messages: list[dict], allowed: list[dict], total_allowed: int) -> list[dict]:
-    """messages: [{id, content}]；allowed: [{name, kind}]（闭集词表）"""
-    vocab = "、".join(f"{t['name']}（{t['kind']}）" for t in allowed) or "（空）"
-    blocks = []
-    for i, m in enumerate(messages, 1):
-        body = (m["content"] or "").replace("\n", " ")
-        if len(body) > 400:
-            body = body[:400] + "…"
-        blocks.append(f"[{i}] {body}")
-    return [
-        {"role": "system", "content": TAGGER_SYSTEM},
-        {"role": "user", "content":
-            f"【允许的标签】（共 {total_allowed} 个，只能用这些）\n{vocab}\n\n"
-            f"【待打标消息】\n" + "\n".join(blocks)},
-    ]
+2. "record"：这段话要不要进他的个人记忆。
+   - false：他在让你干活（"分析这篇 pdf""把这段代码改成异步""跑一下测试"）。
+     这类话的价值在于产出物，不属于"关于他的事"，不要记。
+   - true：其余都算——闲聊、吐槽、说他看到/想到/担心的事、讨论自己的选择。
+     一份 JD、一张截图、一段他觉得有意思的文字，只要他是**在跟你聊**，就是 true。
 
+3. "queries"：这一轮要从记忆里查哪几条。**可以空**（闲聊、纯知识问题就空）。
+   每条是 {"kind": "...", "value": "..."}，kind 三选一：
+   - "tag"：清单里有的类目名（例如 手冲咖啡、酒店、求职）。查它会连带子类。
+     清单里没有的类目不要编。
+   - "text"：要按原文精确匹配的词（人名、型号、地名、编号）。
+     可以是他说过的词，也可以是他没说但清单里有对应说法的词。
+   - "time"：时间范围，写 YYYY-MM-DD。
+   最多 5 条，不要为了凑数而查。
 
-def build_second_opinion_messages(
-    user_text: str, recent: list[dict], limit: int = 4, now_line: str = ""
-) -> list[dict]:
-    lines = []
-    for m in recent[-limit:]:
-        who = "用户" if m.get("role") == "user" else "助手"
-        lines.append(f"{who}: {(m.get('content') or '').replace(chr(10), ' ')[:100]}")
-    block = "\n".join(lines) if lines else "（无）"
-    head = f"【{now_line}】\n\n" if now_line else ""
-    return [
-        {"role": "system", "content": SECOND_OPINION_SYSTEM},
-        {"role": "user", "content":
-            f"{head}【最近对话】\n{block}\n\n【用户当前输入】\n{user_text}"},
-    ]
+判断示例：
+- "分析一下这篇 pdf" → domain="work"，record=false，queries=[]
+- "帮我评估一下这篇论文的技术路线" → domain="work"，record=false，queries=[]
+- "这朵云还挺好看的" → domain="casual"，record=true，queries=[]
+- "（一份 JD）这个岗位怎么样" → domain="casual"，record=true，queries=[tag:工作, text:该岗位关键词]
+- "耶加雪菲这包怎么样" → record=true，queries=[tag:手冲咖啡]（清单里有这一类）
+- "温德姆是什么体系的" → domain="casual"，record=true，queries=[tag:酒店]
+- "我十月去甲省怎么玩" → domain="casual"，record=true，queries=[tag:旅行]
 
+再输出 "reason"：一句话说明你为什么这么判。
 
-ROUTER_SYSTEM = """你是一个意图路由器。只输出 JSON，不要任何解释或代码围栏。
-
-判断用户这句话，输出以下字段：
-
-- "domain": "work" 或 "casual"
-  work   = 需要专业产出或执行：论文、代码、技术方案、数据分析、正式文书、评估某种技术
-  casual = 聊天、情绪、生活琐事、随口提问、发图讨论感受
-- "need_recall": 布尔值，是否需要回溯历史对话才能回答
-  明确提到过去（上次/之前/记得/那件事）或需要用户的历史状态（行程、买了没、说过什么）时为 true
-- "keywords": 字符串数组，用于检索历史，2-4 个
-  必须**出自【用户当前输入】**，不要从【最近对话】里搬词；
-  优先实体、专有名词、型号、编号、人名、地名；没有明确实体就给空数组
-  禁止把"上次""之前""那件事"这类虚词当作关键词
-- "ambiguous": 布尔值，指代是否不明（例如只说"那件事""就那个"而没有具体对象）
-- "tags": 字符串数组，0-3 个，**从【可选标签】里逐字选**，表示这句话涉及哪些标签。
-  用户常用同义词或指代（"那家光学公司"→"某激光公司"、"那个股票"→"某航运公司"），
-  这时靠标签检索，字面词是查不到的。跟任何标签都无关、或【可选标签】为空时给空数组，
-  **不要凭猜测硬塞**。
-- "reason": 一句话理由
-
-只输出 JSON。"""
+只输出 JSON。""" 
 
 
 def build_router_messages(
     user_text: str, recent: list[dict], limit: int = 6, now_line: str = "",
-    vocab: list[str] | None = None,
+    vocab: list[str] | None = None, catalogue: str = "",
 ) -> list[dict]:
     """路由器只看最近几轮，用来消解代词（"他""那个"指谁）。
 
@@ -376,10 +283,11 @@ def build_router_messages(
     vocab_block = ""
     if vocab:
         vocab_block = f"【可选标签】（只能从这里逐字选）\n{'、'.join(vocab)}\n\n"
+    cat_block = f"【可查清单】（库里实际有内容的类目，按段数排）\n{catalogue}\n\n" if catalogue else ""
     return [
         {"role": "system", "content": ROUTER_SYSTEM},
         {"role": "user", "content":
-            f"{head}{vocab_block}【最近对话】\n{recent_block}\n\n【用户当前输入】\n{user_text}"},
+            f"{head}{cat_block}{vocab_block}【最近对话】\n{recent_block}\n\n【用户当前输入】\n{user_text}"},
     ]
 
 
@@ -460,114 +368,75 @@ def render_hits(hits: list[dict], limit: int, per_hit: int) -> str:
         when = h.get("created_at_local", "未知")
         title = h.get("conversation_title") or "（无标题）"
         body = _clip(h.get("content", ""), per_hit)
-        blocks.append(f"[{when}] 《{title}》\n{body}")
+        blocks.append(f"[{when}] 《{title}》#{h.get('id')}\n{body}")
     return "\n\n".join(blocks)
 
 
-def build_chat_messages(
-    *,
+# ---------------------------------------------------------------- 组装
+
+# 材料块的标题。顺序固定：关于我 → 最近这段对话 → 相关历史 → 现在。
+BLOCK_PROFILE = "【关于我】"
+BLOCK_HOT = "【最近这段对话】"
+BLOCK_HITS = "【相关历史】"
+BLOCK_NOW = "【现在】"
+
+# 画像文件超过这么多字只提醒，不截断——半份画像比没有更容易误导。
+PROFILE_WARN_CHARS = 3000
+
+
+def load_profile(cfg) -> str:
+    """读 profile.md 原文。
+
+    **不解析、不概括、不截断**：它就是用户自己写的那几行。
+    文件不存在就返回空串（那一块整个不出现，而不是留个空壳）。
+    """
+    name = str(cfg.get("chat", "profile_file", default="profile.md") or "profile.md")
+    try:
+        path = cfg.root / name
+        if not path.exists():
+            return ""
+        text = path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+    if len(text) > PROFILE_WARN_CHARS:
+        import sys
+        print(f"[pmem] 提醒：{name} 有 {len(text)} 字，超过建议长度 "
+              f"{PROFILE_WARN_CHARS}；不截断，但太长会稀释注意力。", file=sys.stderr)
+    return text
+
+
+def build_turn_messages(
     user_text: str,
-    hot_text: str,
-    hits_text: str,
-    domain: str,
-    clarify: str | None = None,
-    gated: bool = False,
-    now_line: str = "",
+    *,
     persona: str = "",
+    profile: str = "",
+    hot: str = "",
+    hits: str = "",
+    now_line: str = "",
 ) -> list[dict]:
-    parts: list[str] = []
-    if now_line:
-        parts.append(f"【{now_line}】")
-    if hot_text:
-        parts.append("【最近对话（热记忆）】\n" + hot_text)
-    if hits_text:
-        label = "【证据（已通过审核，全部都要用到）】" if gated else "【检索到的历史片段（冷记忆）】"
-        parts.append(label + "\n" + hits_text)
-    if not parts:
-        parts.append("【记忆片段】\n（无）")
+    """把这一轮要发的东西拼成 messages。**唯一**的组装入口。
 
-    if clarify:
-        parts.append("【待确认】\n" + clarify)
+    形状是固定的（见 docs/REQUIREMENTS.md 第 4 节）：
+    口径 → 关于我 → 最近这段对话 → 相关历史 → 现在 → 用户这句话。
+    材料块可以缺席；缺席就是整块不出现。
 
-    context = "\n\n".join(parts)
-    if clarify:
-        system = SYSTEM_CLARIFY
-    elif gated:
-        system = SYSTEM_GATED
-    else:
-        system = SYSTEM_CHAT
-
+    这里**不接受**调用方传历史：上下文只有这一个来源。
+    """
+    system = BASE
     if persona.strip():
         system = PERSONA_TEMPLATE.format(persona=persona.strip()) + "\n\n" + system
 
-    return [
-        {"role": "system", "content": system},
-        {"role": "system", "content": context},
-        {"role": "user", "content": user_text},
-    ]
-
-
-def clarify_question(candidates: list[dict], user_text: str) -> str:
-    """歧义时带候选反问。候选不是猜的答案，是让用户挑的锚点。"""
-    if not candidates:
-        return ("我不太确定「那件事」指的是哪一件。你可以补一个关键词，"
-                "或者告诉我大概是什么时候吗？")
-    lines = ["我不太确定你指的是哪一件，能确认一下吗？", ""]
-    for i, c in enumerate(candidates[:3], 1):
-        when = c.get("created_at_local", "未知时间")
-        title = (c.get("conversation_title") or "").strip()
-        snippet = (c.get("content") or "").replace("\n", " ")[:60]
-        lines.append(f"{i}. {when}｜{title}｜{snippet}")
-    lines.append("")
-    lines.append("回复序号，或者直接补一句更具体的描述。")
-    return "\n".join(lines)
-
-
-def clarify_missing_object(domain: str, user_text: str) -> str:
-    """歧义但**不需要回溯历史**时的回应：缺的是"对象"，不是"哪件事"。
-
-    例如"帮我评估这篇论文"——它要的是一份文件，不是从历史对话里挑一场。
-    这两类歧义必须分开，否则会拿一堆不相干的陈年对话当候选。
-    """
-    if domain == "work":
-        return ("我需要知道具体处理对象。可以把文件（PDF / docx / 代码 / 表格）发给我，"
-                "或者告诉我标题或链接，我再开始。")
-    return ("这句话里我没找到具体的对象。能补一个名字、型号、地点，"
-            "或者大概的时间范围吗？")
-
-
-def insufficient_reply(missing: str, hint: str = "") -> str:
-    """证据门的"不足"回应。
-
-    注意它和 not_found_reply 的区别：这里**有命中**，只是不够。
-    这两件事对用户是不同的信息，不能混成一句"没找到"。
-    """
-    lines = ["我查到了几条相关记录，但不足以回答这个问题。"]
-    if missing:
-        lines.append(f"缺的是：{missing}")
-    if hint:
-        lines.append(hint)
-    return "\n".join(lines)
-
-
-def insufficient_ask(missing: str, hint: str = "",
-                     keywords: list[str] | None = None) -> str:
-    """证据门判"不足"时**先问细节**，而不是只陈述不足。
-
-    用户 2026-11-06 定的偏好：指代太模糊时（"那家光学公司"），
-    宁可反问时间/岗位/对象，也不要猜、也不要只丢一句"查到了但不够"。
-    猜错的代价高于多问一句。
-    """
-    kw = "、".join(k for k in (keywords or []) if k)
-    head = (f"我按「{kw}」查到几条相关记录，但不够回答这个问题。"
-            if kw else "我查到几条相关记录，但不够回答这个问题。")
-    lines = [head]
-    if missing:
-        lines.append(f"缺的是：{missing}")
-    if hint:
-        lines.append(hint)
-    lines.append("能补一个细节吗——比如大概是什么时候，或者具体是哪家公司/哪个岗位？")
-    return "\n".join(lines)
+    out: list[dict] = [{"role": "system", "content": system}]
+    if profile.strip():
+        out.append({"role": "system", "content": BLOCK_PROFILE + "\n" + profile.strip()})
+    if hot.strip():
+        out.append({"role": "system", "content": BLOCK_HOT + "\n" + hot.strip()})
+    if hits.strip():
+        out.append({"role": "system", "content": BLOCK_HITS + "\n" + hits.strip()})
+    if now_line.strip():
+        out.append({"role": "system", "content": BLOCK_NOW + " " + now_line.strip()})
+    out.append({"role": "user", "content": user_text})
+    return out
 
 
 def not_found_reply(user_text: str, tried: list[str]) -> str:

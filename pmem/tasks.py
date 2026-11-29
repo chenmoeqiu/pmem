@@ -154,9 +154,10 @@ def run_inline(
     ctx = ports.build_context(con, cfg, provider, t["goal"])
     # 任务必须用**任务专用**的系统提示，不能复用"记忆助手"的人设：
     # 后者会把"记忆里没有"当成"不能做"，于是连"写个模板"都拒绝。
+    off = float(cfg.get("runtime", "utc_offset_hours", default=8))
     messages = prompt.build_task_messages(
         t["goal"], hits_text=ctx.get("hits_text", ""),
-        now_line=prompt.current_time_line(),
+        now_line=prompt.current_time_line(off),
     )
 
     if dry:

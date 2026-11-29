@@ -18,10 +18,10 @@ import json
 import sqlite3
 from typing import Any
 
-from . import clock, entities
+from . import clock, entities, llm
 
 HINT_WORDS = ("离职", "入职", "跳槽", "offer", "前司", "前公司", "现司", "裸辞",
-              "gap", "上家", "从原公司", "原公司", "实习", "转正")
+              "gap", "上家", "从 原公司", "hkc", "实习", "转正")
 
 INFER_SYSTEM = """你在从用户的对话里提取**任职经历**。每条消息带 id 和本地日期。
 
@@ -38,10 +38,8 @@ INFER_SYSTEM = """你在从用户的对话里提取**任职经历**。每条消�
 {"episodes":[{"org":"前司","role":"工艺工程师","from":"","to":"2025-03-05",
 "evidence":[1234,1235],"basis":"我在3月5日离职"}]}"""
 
-ORG_ALIASES = ("前司", "现司", "上家", "前公司", "现公司")
-
-
-def candidates(con: sqlite3.Connection, *, limit: int = 45) -> list[dict[str, Any]]:
+def candidates(con: sqlite3.Connection, *, limit: int = 45,
+               utc_offset_hours: float = 8) -> list[dict[str, Any]]:
     """含任职线索的用户消息，按时间正序。"""
     rows = con.execute(
         """SELECT id, created_at, content FROM messages
@@ -51,7 +49,8 @@ def candidates(con: sqlite3.Connection, *, limit: int = 45) -> list[dict[str, An
     for r in rows:
         text = r["content"] or ""
         if any(w in text for w in HINT_WORDS):
-            out.append({"id": int(r["id"]), "when": clock.local_str(r["created_at"]),
+            out.append({"id": int(r["id"]),
+                        "when": clock.local_str(r["created_at"], utc_offset_hours),
                         "text": text.replace("\n", " ")[:200]})
     return out[-limit:] if limit else out
 
@@ -62,7 +61,8 @@ def _batch_text(msgs: list[dict]) -> str:
 
 def run(con: sqlite3.Connection, cfg, provider, *, limit: int = 45,
         batch: int = 15, dry: bool = False) -> dict[str, Any]:
-    msgs = candidates(con, limit=limit)
+    off = float(cfg.get("runtime", "utc_offset_hours", default=8))
+    msgs = candidates(con, limit=limit, utc_offset_hours=off)
     stat = {"scanned": len(msgs), "batches": 0, "episodes": 0,
             "written": 0, "skipped_dup": 0, "skipped_confirmed": 0,
             "no_evidence": 0, "errors": [], "items": []}
@@ -77,7 +77,7 @@ def run(con: sqlite3.Connection, cfg, provider, *, limit: int = 45,
                 [{"role": "system", "content": INFER_SYSTEM},
                  {"role": "user", "content": "【消息】\n" + _batch_text(chunk)}],
                 max_tokens=1200)
-            data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            data = (llm.extract_json(raw) if isinstance(raw, str) else raw) or {}
         except Exception as e:  # noqa: BLE001
             stat["errors"].append(f"批次 {stat['batches']} 失败：{type(e).__name__}")
             continue
